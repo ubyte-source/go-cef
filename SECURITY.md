@@ -54,7 +54,7 @@ bytes `Parse`, `UnmarshalText`, `UnescapeHeader` and `UnescapeExtValue` read. It
   module has no cgo and requires no module.
 - **Views.** `Bytes`, and the unescapers for a field without a backslash, return slices of the input
   whose capacity ends with the field, so an append copies instead of writing over the input; the
-  unescapers write only `dst`.
+  unescapers write only `dst`, which must not be a view that one of them returned.
 - **One reading.** The seventh `|` is required: a line that ends before it fails with
   `ErrIncompleteHeader`, and `HeaderComplete` is false. In a line that omits it, a `|` of the
   extension is read as the seventh, and `SeverityLevel` reports false for the field before it. A `|`
