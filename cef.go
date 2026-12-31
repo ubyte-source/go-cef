@@ -1,7 +1,7 @@
 package cef
 
 import (
-	"encoding/binary"
+	"bytes"
 	"iter"
 	"slices"
 	"strconv"
@@ -15,20 +15,16 @@ type Version int
 // String returns v in decimal; no allocation for 0 to 99.
 func (v Version) String() string { return strconv.Itoa(int(v)) }
 
-// Span is the byte range [Start, End) of an event's bytes; an Event method reads a Span
-// that does not lie within those bytes as empty.
+// Span is the byte range [Start, End) of the bytes of the Event it was read from; Clone
+// and CloneTo move the Spans of a copy. An Event method reads a Span that does not lie
+// within the event's bytes as empty.
 type Span struct {
 	Start uint32
 	End   uint32
 }
 
 // Len returns End - Start, or 0 when s is inverted.
-func (s Span) Len() uint32 {
-	if s.End < s.Start {
-		return 0
-	}
-	return s.End - s.Start
-}
+func (s Span) Len() uint32 { return s.End - min(s.Start, s.End) }
 
 // IsEmpty reports whether s covers no byte, an inverted s included.
 func (s Span) IsEmpty() bool { return s.Start >= s.End }
@@ -178,26 +174,6 @@ func lookup[T Text](e *Event, key T) (Span, bool) {
 // decimal is the base in which the package writes numbers.
 const decimal = 10
 
-// Shifts of the second to the eighth byte of a little-endian word.
-const (
-	lane1 = 8
-	lane2 = 16
-	lane3 = 24
-	lane4 = 32
-	lane5 = 40
-	lane6 = 48
-	lane7 = 56
-)
-
-// Positions of the fourth to the eighth byte of a word.
-const (
-	byte3 = 3
-	byte4 = 4
-	byte5 = 5
-	byte6 = 6
-	byte7 = 7
-)
-
 // Lanes of a scan word, the scanBytes input bytes a uint64 holds: laneOnes has 1 in
 // each byte, laneLow7 its seven low bits and laneHigh its high bit.
 const (
@@ -215,12 +191,12 @@ func zeroLanes(w uint64) uint64 { return ^((w&laneLow7 + laneLow7) | w) & laneHi
 // past its end zero.
 func keyPack[T Text](key T) uint32 {
 	if len(key) >= wordLen {
-		return uint32(key[0]) | uint32(key[1])<<lane1 | uint32(key[2])<<lane2 |
-			uint32(key[byte3])<<lane3
+		return uint32(key[0]) | uint32(key[1])<<laneBits | uint32(key[2])<<(laneBits+laneBits) |
+			uint32(key[wordLen-1])<<((wordLen-1)*laneBits)
 	}
 	var pack uint32
 	for i := len(key) - 1; i >= 0; i-- {
-		pack = pack<<lane1 | uint32(key[i])
+		pack = pack<<laneBits | uint32(key[i])
 	}
 	return pack
 }
@@ -228,16 +204,11 @@ func keyPack[T Text](key T) uint32 {
 // Bytes returns the bytes s covers as a view whose capacity ends at s.End, never nil:
 // an empty view of no capacity when s is empty, inverted or ends past the event's
 // bytes; no allocation.
-func (e *Event) Bytes(s Span) []byte { return view(e.raw, s) }
-
-// view returns the bytes of raw that s covers, capacity capped at s.End, or an empty
-// view of no capacity when s is empty, inverted or ends past raw.
-func view(raw []byte, s Span) []byte {
-	if s.Start >= s.End || uint64(s.End) > uint64(len(raw)) {
-		var none [0]byte
-		return none[:]
+func (e *Event) Bytes(s Span) []byte {
+	if s.IsEmpty() || uint64(s.End) > uint64(len(e.raw)) {
+		return []byte{}
 	}
-	return raw[s.Start:s.End:s.End]
+	return e.raw[s.Start:s.End:s.End]
 }
 
 // Text returns string(Bytes(s)): one allocation for a span of two bytes or more, none
@@ -295,8 +266,8 @@ func versionLen(v uint16) int {
 	return n
 }
 
-// MarshalText returns AppendText(nil), the text UnmarshalText reads back to an Event
-// equal to e: one allocation, and nil with AppendText's error on failure.
+// MarshalText returns AppendText(nil), which UnmarshalText reads back to e's version,
+// fields and pairs: one allocation, and nil with AppendText's error on failure.
 //
 //nolint:revive // every Event method takes a pointer; by value a call passes the whole Event
 func (e *Event) MarshalText() ([]byte, error) { return e.AppendText(nil) }
@@ -306,9 +277,7 @@ func (e *Event) MarshalText() ([]byte, error) { return e.AppendText(nil) }
 // bytes or pairs when e's are too few, or over 64 KiB for a text that needs no more.
 func (e *Event) UnmarshalText(text []byte) error {
 	if !exceedsSpans(len(text)) { // Parse refuses a longer text and keeps none of it
-		b := e.ownBytes(len(text))
-		copy(b, text)
-		text = b
+		text = e.own(text)
 	}
 	return e.Parse(text, MaxExtensions)
 }
@@ -330,6 +299,7 @@ const (
 	summaryMore   = " ..."
 	summaryCut    = "..."
 	summaryClose  = "}"
+	summaryLabels = len(" vendor= product= devver= classid= name= sev=")
 	summaryDigits = len("18446744073709551615")
 )
 
@@ -339,29 +309,24 @@ const (
 func (e *Event) String() string {
 	labels := [headerFields]string{" vendor=", " product=", " devver=", " classid=", " name=", " sev="}
 	shown := e.pairs[:min(len(e.pairs), shownPairs)]
-	n := len(summaryOpen) + len(summaryCount) + 2*summaryDigits + len("[]") + len(summaryMore) +
-		len(summaryClose)
-	var views [headerFields][]byte
-	for i, s := range e.header {
-		views[i] = e.Bytes(s)
-		n += len(labels[i]) + len(views[i])
-	}
+	lo, hi := e.coveredRange(nil)
+	n := len(summaryOpen) + summaryLabels + hi - lo + len(summaryCount) + 2*summaryDigits + len("[]") +
+		len(summaryMore) + len(summaryClose)
 	for i := range shown {
 		n += len(" =") + len(e.Bytes(shown[i].keySpan())) + shownValueLen + len(summaryCut)
 	}
-	lo, hi := e.coveredRange(nil)
-	breaks := hasLineBreak(view(e.raw, Span{Start: offset(lo), End: offset(hi)}))
+	breaks := hasLineBreak(e.raw[lo:hi])
 	var b strings.Builder
 	b.Grow(n)
 	var digits [summaryDigits]byte
 	b.WriteString(summaryOpen)
 	b.Write(strconv.AppendUint(digits[:0], uint64(e.version), decimal))
-	for i, v := range views {
+	for i, s := range e.header {
 		b.WriteString(labels[i])
 		if breaks {
-			writeLine(&b, v)
+			writeLine(&b, e.Bytes(s))
 		} else {
-			b.Write(v)
+			b.Write(e.Bytes(s))
 		}
 	}
 	b.WriteString(summaryCount)
@@ -374,14 +339,13 @@ func (e *Event) String() string {
 // copyTo makes dst a copy of e that owns its bytes and pairs, and returns it.
 func (e *Event) copyTo(dst *Event) *Event {
 	lo, hi := e.coveredRange(e.pairs)
-	b := dst.ownBytes(hi - lo)
-	copy(b, e.raw[lo:hi])
+	raw := dst.own(e.raw[lo:hi])
 	if cap(dst.pairs) < len(e.pairs) {
 		dst.pairs = make([]pair, 0, len(e.pairs))
 	}
 	dst.pairs = append(dst.pairs[:0], e.pairs...)
 	dst.header, dst.version, dst.headerComplete = e.header, e.version, e.headerComplete
-	dst.raw = b
+	dst.raw = raw
 	dst.rebase()
 	return dst
 }
@@ -400,16 +364,16 @@ func (e *Event) coveredRange(pairs []pair) (lo, hi int) {
 	return lo, hi
 }
 
-// keptBytes is the most owned bytes an Event keeps for a copy that needs fewer.
+// keptBytes is the most owned bytes an Event keeps for a copy that needs no more.
 const keptBytes = 64 << 10
 
-// ownBytes returns n bytes of storage e owns, reusing e.owned unless it is too small,
-// or holds more than keptBytes for n that does not.
-func (e *Event) ownBytes(n int) []byte {
-	if c := cap(e.owned); n > c || (c > keptBytes && n <= keptBytes) {
-		e.owned = make([]byte, n)
+// own returns a copy of b in storage e owns, reusing e.owned unless it is too small, or
+// holds more than keptBytes for a b that does not.
+func (e *Event) own(b []byte) []byte {
+	if c := cap(e.owned); len(b) > c || (c > keptBytes && len(b) <= keptBytes) {
+		e.owned = make([]byte, 0, len(b))
 	}
-	return e.owned[:n]
+	return append(e.owned[:0], b...)
 }
 
 // rebase moves e's spans down by the start of its Device Vendor field, where the bytes
@@ -480,23 +444,10 @@ func (e *Event) writePairs(b *strings.Builder) {
 	b.WriteByte(']')
 }
 
-// hasLineBreak reports whether b holds a byte up to '\r', as every CR and LF is: a word
-// at a time from b's start and from its last scanBytes bytes, or a byte at a time when
-// b holds fewer.
+// hasLineBreak reports whether b holds a CR or an LF.
 func hasLineBreak(b []byte) bool {
-	if len(b) < scanBytes {
-		return slices.ContainsFunc(b, func(c byte) bool { return c <= '\r' })
-	}
-	low := lowLanes(binary.LittleEndian.Uint64(b[len(b)-scanBytes:]))
-	for p := 0; p+scanBytes < len(b); p += scanBytes {
-		low |= lowLanes(binary.LittleEndian.Uint64(b[p:]))
-	}
-	return low&laneHigh != 0
+	return bytes.IndexByte(b, '\n') >= 0 || bytes.IndexByte(b, '\r') >= 0
 }
-
-// lowLanes returns a word whose laneHigh bits are not all zero when a byte of w is at
-// most '\r'.
-func lowLanes(w uint64) uint64 { return (w - ('\r'+1)*laneOnes) &^ w }
 
 // writeLine writes v to b with each CR or LF written as a space.
 func writeLine(b *strings.Builder, v []byte) {

@@ -17,8 +17,7 @@ Source: this repository. Licence: Apache-2.0, but for the lines of the standard 
 names, which are quoted from it to test against it. Each file holds events in the CEF output of the
 products or the grammar case the table names, one event a line.
 `TestEventParseMatchesTheReferenceOnTheCorpus` parses every line of every `.cef` file and compares
-the result with the reference parser `refParse` of `doc_test.go`, and
-`TestEventAppendTextRoundTrips` writes each event that Parse reads as text and parses it back.
+the result with the reference parser `refParse` of `doc_test.go`.
 
 | file | events | content |
 |---|---|---|
@@ -157,8 +156,9 @@ A conformance file is a JSON array of cases. Each case has a `name`, the failure
 names it; a `line`, the input Parse reads; a `version`; a `header`, the six fields Device Vendor,
 Device Product, Device Version, Device Event Class ID, Name and Severity decoded by UnescapeHeader;
 `pairs`, each key with its value decoded by UnescapeExtValue, in order, absent for an event without
-pairs; and a `fault`, the sentinel Parse returns, such as `ErrPrefix`, absent when Parse returns
-nil. A case may also hold a `severityLevel`: the `level`, `number` and `ok` that SeverityLevel gives
-for its Severity field. `TestEventParseReadsTheStandardExamples` and
-`TestEventParseReadsTheLogstashCases` of `parse_test.go` parse each line with `MaxExtensions` and
-compare the version, the decoded header fields, the pairs and the error with the case.
+pairs; a `fault`, the sentinel Parse returns, such as `ErrPrefix`, absent when Parse returns nil;
+and the `position` of the fault, the byte offset of the `*ParseError`, absent when it is 0. A case
+may also hold a `severityLevel`: the `level`, `number` and `ok` that SeverityLevel gives for its
+Severity field. `TestEventParseReadsTheStandardExamples` and `TestEventParseReadsTheLogstashCases`
+of `parse_test.go` parse each line with `MaxExtensions` and compare the version, the decoded header
+fields, the pairs, the error and its position with the case.

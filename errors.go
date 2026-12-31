@@ -42,15 +42,15 @@ const (
 )
 
 // ParseError is a fault of Parse: Err, the sentinel, and Position, the zero-based byte
-// offset where Parse found it. Error and Unwrap need Err, which the zero value lacks;
-// nothing writes a ParseError Parse returned, so readers may share it.
+// offset where Parse found it. The zero value lacks the Err that Error needs; nothing
+// writes a ParseError Parse returned, so readers may share it.
 type ParseError struct {
 	Err      error
 	Position uint32
 }
 
-// Error returns Err's text and the offset, as "cef: incomplete CEF header at byte 19";
-// one allocation.
+// Error returns the text of Err, which must not be nil, and the offset, as "cef:
+// incomplete CEF header at byte 19"; one allocation.
 func (e *ParseError) Error() string {
 	text := e.Err.Error()
 	var b strings.Builder

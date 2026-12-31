@@ -24,8 +24,8 @@ bytes `Parse`, `UnmarshalText`, `UnescapeHeader` and `UnescapeExtValue` read. It
 - Resource exhaustion: time or memory that grows faster than the input, and pair storage past the
   limit the caller declares.
 - Panics on any input.
-- Readings that shift fields: an extension read as the Severity field, a header field cut at an
-  escaped `|`, a pair split where no key starts.
+- Readings that shift fields: an extension that passes for the Severity field, a header field cut at
+  an escaped `|`, a pair split where no key starts.
 - Views that let an append write over the input.
 - Input bytes reaching a caller's logs through errors.
 
@@ -39,7 +39,7 @@ bytes `Parse`, `UnmarshalText`, `UnescapeHeader` and `UnescapeExtValue` read. It
 - **Bounded memory.** `Parse` allocates only the pair storage, 16 bytes a pair up to the limit it is
   given, and the `*ParseError` of a fault, and it copies no input. Its stack use is constant:
   nothing recurses. An Event drops owned bytes past 64 KiB when its next copy or text needs at most
-  64 KiB, and keeps them otherwise.
+  64 KiB, and otherwise keeps them until one needs more than they hold.
 - **A declared pair limit.** Every `Parse` names the most pairs it accepts, and past it fails with
   `ErrExtOverflow`, the pairs before kept. `MaxExtensions` (256) is the limit for a caller that
   declares none, and the limit of `UnmarshalText`.
@@ -47,23 +47,27 @@ bytes `Parse`, `UnmarshalText`, `UnescapeHeader` and `UnescapeExtValue` read. It
   indexes, with `ErrInputTooLarge` before reading it, and `UnmarshalText` before copying it.
 - **No panic on any input.** `Parse`, `UnmarshalText` and the unescapers return on every input; fuzz
   targets check them against a reference parser and a reference unescaper written apart from the
-  code. The panics the godoc names come from a broken precondition only: a nil destination for
-  `CloneTo`, and `Error` on a `ParseError` that holds no `Err`.
+  code. Only a broken precondition panics: a nil Event or `ParseError`, a nil destination for
+  `CloneTo`, `Error` on a `ParseError` that holds no `Err`, and a read of a value copy of an Event
+  after a `Parse`, `CloneTo` or `UnmarshalText` into the other copy.
 - **Memory safety.** No file imports `unsafe`, tests included, which a lint rule enforces; the
   module has no cgo and requires no module.
 - **Views.** `Bytes`, and the unescapers for a field without a backslash, return slices of the input
   whose capacity ends with the field, so an append copies instead of writing over the input; the
   unescapers write only `dst`.
-- **One reading.** The seventh `|` is required, so an extension never becomes the Severity field; a
-  `|` that an odd run of backslashes precedes stays in its field; a value ends only where a run of
-  key bytes and an `=` start after a space. `Ext` and `ExtString` return the last pair of a repeated
-  key, and `ExtAt` and `All` show every pair, so a caller that checks every pair sees the
-  repetition.
+- **One reading.** The seventh `|` is required: a line that ends before it fails with
+  `ErrIncompleteHeader`, and `HeaderComplete` is false. In a line that omits it, a `|` of the
+  extension is read as the seventh, and `SeverityLevel` reports false for the field before it. A `|`
+  that an odd run of backslashes precedes stays in its field; a value ends only where a run of key
+  bytes and an `=` start after a space, or with the extension. `Ext` and `ExtString` return the last
+  pair of a repeated key, and `ExtAt` and `All` show every pair, so a caller that checks every pair
+  sees the repetition.
 - **Errors.** A `ParseError` holds the sentinel and the byte offset, and no error text holds input
   bytes.
 - **Output.** `AppendText` and `MarshalText` write only an Event whose text reads back to it: they
   refuse an incomplete header, more than `MaxExtensions` pairs, a last value that a cut at a pair
-  limit left ending in a space, CR or LF, and text that is not UTF-8. `AppendEscapedHeader` and
+  limit left ending in a space, CR or LF, and text that is not UTF-8. They write a raw CR or LF of
+  the input as it is, so the text of one Event may span lines. `AppendEscapedHeader` and
   `AppendEscapedExtValue` escape every byte that would end a field or a value early, and write CR
   and LF so that no event spans two lines.
 
@@ -116,4 +120,4 @@ the sentinel of that limit, and `UnmarshalText`, `AppendText` and `MarshalText` 
   behind.
 - Native fuzzing (`fuzz.yml`, weekly, and `make fuzz`) over every `Fuzz` function, listed by `make
   fuzz-list`, each with a reference parser, the tables of Version 27 written as literals, `strconv`,
-  `utf8` or a reference unescaper as its oracle.
+  `utf8`, a reference unescaper or a reference escaper as its oracle.

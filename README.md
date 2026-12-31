@@ -119,14 +119,14 @@ fmt.Println(string(line), cef.ValidKey("msg"))
 ```
 
 The three take a string or a byte slice, named types included, and allocate nothing when `dst` has
-room. `Parse` drops the trailing spaces of the last value of an event, so a writer that keeps them
-puts that pair before another.
+room; the text they read must not lie in the free capacity of `dst`. `Parse` drops the trailing
+spaces of the last value of an event, so a writer that keeps them puts that pair before another.
 
 ## Ownership and lifetime
 
-- An Event reads the input of its last `Parse` in place until its next `Parse`: the input is not to
-  be written while the Event is read, and `Reset` drops the Event's reference to it and keeps the
-  storage, for an Event kept in a pool.
+- An Event reads the input of its last `Parse` in place until its next `Parse`, `UnmarshalText` or
+  `Reset`, or a `CloneTo` into it: the input is not to be written while the Event is read, and
+  `Reset` drops the Event's reference to it and keeps the storage, for an Event kept in a pool.
 - `Bytes` and the views `UnescapeHeader` and `UnescapeExtValue` return for a clean field are slices
   of the input whose capacity ends with the field, so an append to one copies instead of writing
   over the input.
@@ -134,7 +134,9 @@ puts that pair before another.
   the bytes from its first header field to the end of its last span when there are any, and one for
   its pairs when there are any. `CloneTo` writes the copy into an Event of the caller's, reusing its
   storage, with no allocation when the storage has room, unless it drops owned bytes past 64 KiB as
-  below; `e.CloneTo(e)` makes `e` own its bytes.
+  below; `e.CloneTo(e)` makes `e` own its bytes. The bytes of a copy start at its first header
+  field, so a span read from an Event is not to be used on its copy, nor on `e` after
+  `e.CloneTo(e)`.
 - `UnmarshalText` copies the text into bytes the Event owns and parses the copy under
   `MaxExtensions`.
 - `CloneTo` and `UnmarshalText` write only bytes the Event owns, which they reuse unless too few, or
@@ -157,8 +159,9 @@ fmt.Println(kept.Text(kept.DeviceVendor()), kept.Text(act))
 // Output: Vendor allow
 ```
 
-`AppendText` writes an Event as text that `UnmarshalText` reads back to an equal Event, with the
-spaces after `CEF:` and around the extension dropped:
+`AppendText` writes an Event as text that `UnmarshalText` reads back to the same version, fields and
+pairs, with the spaces after `CEF:` and before the first key, and the spaces, CRs and LFs after the
+last value, dropped:
 
 ```go
 line := []byte("CEF:  0|Vendor|Product|1.0|100|Name|5|  src=10.0.0.1   \r\n")
@@ -211,8 +214,8 @@ before the fault. After `ErrInputTooLarge` the Event is the zero Event, and afte
   runs from it to the end of the input.
 - The last duplicate key wins: `Ext` and `ExtString` return the value of the last pair with the key,
   while `ExtAt` and `All` show every pair.
-- The trailing spaces, CRs and LFs of the extension are dropped, so the last value never ends in
-  one, and the spaces before the first key are skipped.
+- The trailing spaces, CRs and LFs of the extension are dropped, so the last value of an extension
+  read to its end never ends in one, and the spaces before the first key are skipped.
 - A value runs to the space before the next run of key bytes that a space precedes and an `=` ends.
   The spaces before a key, except the one that separates the pairs, belong to the value before it:
   `a=1   b=2` gives `a` the value `1` and two spaces. An empty value, as in `src= dst=1`, is an
@@ -263,10 +266,10 @@ with no sign, space or leading zero; a name matches in any letter case.
 
 `AppendText` and `MarshalText` write `CEF:`, the version, the six header fields and the pairs as the
 input holds them, escapes kept, with one `|` after each field. They refuse an Event whose text would
-not read back to it, in this order: `ErrIncompleteHeader` unless `HeaderComplete`, then
-`ErrExtOverflow` for an Event of more than `MaxExtensions` pairs or one whose last value a cut at a
-pair limit left ending in a space, CR or LF, then `ErrInvalidUTF8` when the text is not UTF-8.
-`AppendText` allocates nothing when `dst` has room, and `MarshalText` allocates the text once.
+not read back to it, or is not UTF-8, in this order: `ErrIncompleteHeader` unless `HeaderComplete`,
+then `ErrExtOverflow` for an Event of more than `MaxExtensions` pairs or one whose last value a cut
+at a pair limit left ending in a space, CR or LF, then `ErrInvalidUTF8`. `AppendText` allocates
+nothing when `dst` has room, and `MarshalText` allocates the text once.
 
 ## Operational limits
 
@@ -274,10 +277,10 @@ pair limit left ending in a space, CR or LF, then `ErrInvalidUTF8` when the text
 |-----------|-------|-----------|
 | Pairs per `Parse` | the caller's `maxExtensions` | `Parse` fails with `ErrExtOverflow` at the first pair past the limit and keeps the pairs before it; a limit of 0 or less admits no pair. |
 | `MaxExtensions` | 256 | The limit of `UnmarshalText`, the most pairs `AppendText` and `MarshalText` write, and the limit to pass to `Parse` for a caller that declares none. |
-| Pair storage | 16 bytes a pair: 16 pairs, or the limit when lower, for the first pair, then twice as many, at least 16, up to the limit; a copy grows it to the pair count of its source | An Event keeps its storage across `Parse` and `Reset`, so memory follows the largest limit the Event is given or the largest event copied into it, and a warm Event parses with no allocation but the `*ParseError` of a fault. |
+| Pair storage | 16 bytes a pair: 16 pairs, or the limit when lower, then twice as many, at least 16, up to the limit; a copy grows it to the pair count of its source | An Event keeps its storage across `Parse` and `Reset`, so memory follows the most pairs the Event has held, parsed within the limit or copied, and a warm Event parses with no allocation but the `*ParseError` of a fault. |
 | Input length | 4294967295 bytes | The most a `Span` indexes: `Parse` refuses a longer input with `ErrInputTooLarge` before reading it, and `UnmarshalText` before copying it. |
 | Version token | 1 to 4 digits without a leading zero, 0 to 9999 | Any other token fails with `ErrVersion`. |
-| Owned bytes of `CloneTo` and `UnmarshalText` | 64 KiB kept | An Event drops owned bytes past 64 KiB when its next copy or text needs at most 64 KiB, and keeps them through `Parse` and `Reset` until then. |
+| Owned bytes of `CloneTo` and `UnmarshalText` | 64 KiB kept | An Event drops owned bytes past 64 KiB when its next copy or text needs at most 64 KiB, and otherwise keeps them, through `Parse` and `Reset`, until one needs more than they hold. |
 | Work per input | linear in the input | `Parse`, the unescapers and the escapers run in time linear in their input, `=` runs, long keys, escaped pipes and backslash runs included. |
 
 ## Performance
@@ -287,11 +290,11 @@ pair limit left ending in a space, CR or LF, then `ErrInvalidUTF8` when the text
 Medians of ten runs of `go test -run '^$' -bench . -benchmem -benchtime 300ms -count 10` with Go
 1.27.2 on linux/amd64, an Intel Xeon Gold 6442Y pinned to 4 cores, default build, no PGO.
 `EventParse` parses into a warm Event: `Pairs58`, `Pairs106` and `Pairs171` are events of that many
-pairs, `EqualsRun` a value of 1000 `=` and `EscapedPipes` a header field of 1000 escaped pipes.
-`EventExtString` looks up the first, a middle and the last of 17 pairs and a missing key,
-`EventClone` and `EventCloneTo` copy events of 10 and 58 pairs, and `Clean`, `Typical` and `Dense`
-are fields with no escape, a few and nothing but escapes. The cases that allocate are the ones that
-return a new string, byte slice or Event by design.
+pairs, `EqualsRun` a value of 3000 bytes that holds 1000 `=`, and `EscapedPipes` a header field of
+1000 escaped pipes. `EventExtString` looks up the first, a middle and the last of 17 pairs and a
+missing key, `EventClone` and `EventCloneTo` copy events of 10 and 58 pairs, and `Clean`, `Typical`
+and `Dense` are fields with no escape, a few and nothing but escapes. The cases that allocate are
+the ones that return a new string, byte slice or Event by design.
 
 | Benchmark | Time [ns/op] | Throughput [MB/s] | Allocated [B/op] | Allocations [allocs/op] |
 |-----------|-------------:|------------------:|-----------------:|------------------------:|
@@ -350,10 +353,18 @@ return a new string, byte slice or Event by design.
 | `ParseErrorError` | 34.2 | | 48 | 1 |
 | `ParseErrorUnwrap` | 1.01 | | 0 | 0 |
 | `ConstErrorError` | 1.62 | | 0 | 0 |
-| `WordAt/Own` | 17.0 | 4364 | 0 | 0 |
-| `WordAt/SharedForm` | 27.1 | 2734 | 0 | 0 |
-| `TextWord/Own` | 15.5 | 3092 | 0 | 0 |
-| `TextWord/SharedForm` | 23.2 | 2073 | 0 | 0 |
+| `WordAt/Own` | | | 0 | 0 |
+| `WordAt/Library` | | | 0 | 0 |
+| `SkipSpaces/Own` | | | 0 | 0 |
+| `SkipSpaces/Library` | | | 0 | 0 |
+| `OddBackslashes/Own` | | | 0 | 0 |
+| `OddBackslashes/Library` | | | 0 | 0 |
+| `ClassStart/Own` | | | 0 | 0 |
+| `ClassStart/Library` | | | 0 | 0 |
+| `FoldMatch/Own` | | | 0 | 0 |
+| `FoldMatch/Library` | | | 0 | 0 |
+| `IsLow/Own` | | | 0 | 0 |
+| `IsLow/Library` | | | 0 | 0 |
 
 ### Other Go CEF parsers
 
@@ -417,11 +428,11 @@ Fields right, out of the fields of the shape:
 | ren3gadem4rm0t | 7/7 | 0/33, error | 100/113 | 0/25, error | 10/13 | 35/67 |
 
 Five rules of Version 27 that the examples do not reach (the spaces a value keeps before the next
-key, trailing spaces, a backslash before a header pipe, UTF-8 text, and a line without the pipe
-after Severity, which a parser refuses) give 36 fields right of 36 to go-cef and Beats, 35 to
-Datadog, VictoriaLogs and pcktdmp, 34 to OpenTelemetry and to the fast configuration of
-ren3gadem4rm0t, 27 to lynxdb and 18 to ren3gadem4rm0t. Beats decode_cef is under the Elastic License
-2.0: it is measured, and none of its code or test data is in this module.
+key, trailing spaces, an escaped backslash before the pipe that ends a header field, UTF-8 text, and
+a line without the pipe after Severity, which a parser refuses) give 36 fields right of 36 to go-cef
+and Beats, 35 to Datadog, VictoriaLogs and pcktdmp, 34 to OpenTelemetry and to the fast
+configuration of ren3gadem4rm0t, 27 to lynxdb and 18 to ren3gadem4rm0t. Beats decode_cef is under
+the Elastic License 2.0: it is measured, and this module takes no code or test data from it.
 ren3gadem4rm0t/cef-parser-go has few importers and is measured for completeness.
 
 ## Testing and gates

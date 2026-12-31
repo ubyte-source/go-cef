@@ -48,9 +48,10 @@ make ci
 than `TESTTIME_MAX` seconds (10). `make final` runs the delivery gates one after another on an idle
 machine: `fmtcheck` (`gofmt -s`), `ci`, `nilaway`, `race-repeat` (`-race -count=10 -shuffle=on`),
 `fuzz-final` (every fuzz target for 60 s), `testtime` and `treecheck`, which after `make clean`
-fails on an artefact, an untracked file of no source kind, a file under `testdata/fuzz` (a crasher
-is an `f.Add` seed of its target), an empty directory, a file not stored with LF, or a
-`.gitattributes` without `* text=auto eol=lf`.
+fails on an artefact, an untracked file of no source kind outside `testdata` (`.env` and the `.idea`
+and `.vscode` folders excepted), a file under `testdata/fuzz` (a crasher is an `f.Add` seed of its
+target), an empty directory, a file not stored with LF, or a `.gitattributes` that does not hold
+`* text=auto eol=lf`.
 
 `make help` lists every target. The fuzz workflow runs every fuzz target weekly, reading the list
 through `make fuzz-list`, which asks `go test -list '^Fuzz'` for every `Fuzz` function of the module
@@ -71,8 +72,8 @@ and fails when there is none. `make fuzz` runs the same list for `FUZZTIME` each
 ## Comments
 
 - English, present tense, short: at most 3 lines per block and 88 columns.
-- They explain what the code cannot say: no history, no notes to self, no citation of a standard, an
-  RFC or a Markdown file, no restated code and no commented-out code.
+- They explain what the code cannot say: no history, no notes to self, no citation of an RFC or a
+  Markdown file, no restated code and no commented-out code.
 - The godoc of every exported identifier is a complete sentence that starts with its name.
 - One package comment, in `doc.go`, one paragraph, which may be longer.
 
@@ -82,20 +83,21 @@ and fails when there is none. `make fuzz` runs the same list for `FUZZTIME` each
   fuzz targets and examples. `doc.go` has none, and `doc_test.go` holds only the fixtures that two
   or more test files use, the reference parser among them, never tests.
 - Test names start with a symbol declared in the sibling file: `Test<Symbol><Scenario>` in
-  CamelCase, such as `TestEventParseNeedsTheSeventhPipe`.
+  CamelCase, such as `TestEventParseKeepsThePairStorage`.
 - Assertions use the standard library only (`t.Fatalf` and `t.Errorf` with got and want). A negative
-  test asserts the specific sentinel, and the byte offset of a `ParseError`.
+  test asserts the specific sentinel; a test of where `Parse` faults asserts the byte offset of its
+  `ParseError` too.
 - Every export has an exact allocation check through `assertAllocs`, which skips the count under the
   race detector.
 - Every export has a benchmark that fails when its result is wrong, checked once before the timed
   loop, times with `b.Loop()` and reports allocations.
 - Every export is called by a fuzz target whose oracle is written independently of the code: the
-  reference parser of `doc_test.go`, the tables of Version 27 written as literals, `strconv`, `utf8`
-  or a reference unescaper.
+  reference parser of `doc_test.go`, the tables of Version 27 written as literals, `strconv`,
+  `utf8`, a reference unescaper or a reference escaper.
 - A shape that could cost more than linear time is timed at two sizes with `assertCost`.
 - Statement coverage stays at 100%, and the tests pass with `GOARCH=386` too.
-- The tests build on unix only: two map 4294967295 and 4294967296 bytes with `syscall.Mmap`, the
-  input bound and one byte past it, without touching memory.
+- The tests build on unix only: those of the input bound, and of the largest int of a 32-bit build,
+  map their input with `syscall.Mmap` and write two pages at most.
 - Each go block of README is a run of lines of an Example, which `go test` runs against its Output
   comment.
 - A test must fail when the behavior it names breaks; check it by breaking the code once before you

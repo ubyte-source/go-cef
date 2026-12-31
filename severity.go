@@ -8,13 +8,17 @@ import (
 // Level is a severity level of the Severity field, which SeverityLevel classifies.
 type Level uint8
 
-// The levels of the Severity field: 0 is Unknown, 1-3 Low, 4-6 Medium, 7-8 High, 9-10
-// Very-High.
+// The levels of the Severity field.
 const (
+	// LevelUnknown is the level of 0 and Unknown, and of a field that is no severity.
 	LevelUnknown Level = iota
+	// LevelLow is the level of 1 to 3 and Low.
 	LevelLow
+	// LevelMedium is the level of 4 to 6 and Medium.
 	LevelMedium
+	// LevelHigh is the level of 7, 8 and High.
 	LevelHigh
+	// LevelVeryHigh is the level of 9, 10 and Very-High.
 	LevelVeryHigh
 )
 
@@ -45,21 +49,7 @@ func (l Level) number() string {
 // and itself, a name in any letter case Unknown 0, Low 3, Medium 6, High 8 or Very-High
 // 10, and anything else LevelUnknown, 0 and false. No allocation.
 func (e *Event) SeverityLevel() (level Level, num int, ok bool) {
-	return classify(e.raw, e.header[fieldSeverity])
-}
-
-// numberLevels holds at index n the Level of the integer severity n.
-const numberLevels = "\x00\x01\x01\x01\x02\x02\x02\x03\x03\x04\x04"
-
-// levelNumbers holds at index l the number that the name of the Level l stands for.
-const levelNumbers = "\x00\x03\x06\x08\x0a"
-
-// classify returns the level, the number and the validity of the severity field s of
-// raw: one digit, "10", or a name.
-func classify(raw []byte, s Span) (Level, int, bool) {
-	b := view(raw, s)
-	var level Level
-	ok := false
+	b := e.Bytes(e.header[fieldSeverity])
 	switch len(b) {
 	case len("7"):
 		return digitLevel(b[0])
@@ -68,13 +58,13 @@ func classify(raw []byte, s Span) (Level, int, bool) {
 	case len("Low"):
 		level, ok = LevelLow, isLow(b)
 	case len("High"):
-		level, ok = LevelHigh, binary.LittleEndian.Uint32(b)|letterFolds == highWord
+		level, ok = LevelHigh, foldMatch(b, "high")
 	case len("Medium"):
-		level, ok = LevelMedium, foldMatch(b, mediWord, diumWord)
+		level, ok = LevelMedium, foldMatch(b, "medium")
 	case len("Unknown"):
-		level, ok = LevelUnknown, foldMatch(b, unknWord, nownWord)
+		level, ok = LevelUnknown, foldMatch(b, "unknown")
 	case len("Very-High"):
-		level, ok = LevelVeryHigh, foldMatch(b, veryWord, highWord) && b[len("Very")] == '-'
+		level, ok = LevelVeryHigh, foldMatch(b, "very-high") && b[len("Very")] == '-'
 	}
 	if !ok {
 		return LevelUnknown, 0, false
@@ -82,12 +72,18 @@ func classify(raw []byte, s Span) (Level, int, bool) {
 	return level, int(levelNumbers[level]), true
 }
 
+// numberLevels holds at index n the Level of the integer severity n, 0 to 9.
+const numberLevels = "\x00\x01\x01\x01\x02\x02\x02\x03\x03\x04"
+
+// levelNumbers holds at index l the number that the name of the Level l stands for.
+const levelNumbers = "\x00\x03\x06\x08\x0a"
+
 // digitLevel returns the level and the number of the one-byte severity field c.
 func digitLevel(c byte) (Level, int, bool) {
-	if d := c - '0'; d < decimal {
-		return Level(numberLevels[d]), int(d), true
+	if !isDigit(c) {
+		return LevelUnknown, 0, false
 	}
-	return LevelUnknown, 0, false
+	return Level(numberLevels[c-'0']), int(c - '0'), true
 }
 
 // isLow reports whether b, of three bytes, is "low" in any letter case.
@@ -102,19 +98,10 @@ const (
 	letterFolds = 0x20202020
 )
 
-// Words of the level names in lower case, as little-endian words of four bytes.
-const (
-	highWord = 'h' | 'i'<<lane1 | 'g'<<lane2 | 'h'<<lane3
-	mediWord = 'm' | 'e'<<lane1 | 'd'<<lane2 | 'i'<<lane3
-	diumWord = 'd' | 'i'<<lane1 | 'u'<<lane2 | 'm'<<lane3
-	unknWord = 'u' | 'n'<<lane1 | 'k'<<lane2 | 'n'<<lane3
-	nownWord = 'n' | 'o'<<lane1 | 'w'<<lane2 | 'n'<<lane3
-	veryWord = 'v' | 'e'<<lane1 | 'r'<<lane2 | 'y'<<lane3
-)
-
-// foldMatch reports whether the first and the last word of b, of wordLen bytes or more,
-// are first and last once its letters are folded to lower case.
-func foldMatch(b []byte, first, last uint32) bool {
-	return binary.LittleEndian.Uint32(b)|letterFolds == first &&
-		binary.LittleEndian.Uint32(b[len(b)-wordLen:])|letterFolds == last
+// foldMatch reports whether the first and the last word of b, its letters folded to
+// lower case, are those of name, as long as b and of wordLen bytes or more.
+func foldMatch(b []byte, name string) bool {
+	want, tail := []byte(name), len(name)-wordLen
+	return binary.LittleEndian.Uint32(b)|letterFolds == binary.LittleEndian.Uint32(want) &&
+		binary.LittleEndian.Uint32(b[tail:])|letterFolds == binary.LittleEndian.Uint32(want[tail:])
 }

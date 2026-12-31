@@ -140,6 +140,7 @@
     "name": "v27 p.5: the version is an integer, none given",
     "line": "CEF:|Security|threatmanager|1.0|100|worm successfully stopped|10|",
     "fault": "ErrVersion",
+    "position": 4,
     "version": 0,
     "header": ["", "", "", "", "", ""]
   },
@@ -147,6 +148,7 @@
     "name": "v27 p.5: specification 0.1 writes version 0, not 0.1",
     "line": "CEF:0.1|Security|threatmanager|1.0|100|worm successfully stopped|10|src=10.0.0.1",
     "fault": "ErrVersion",
+    "position": 4,
     "version": 0,
     "header": ["", "", "", "", "", ""]
   },
@@ -154,6 +156,7 @@
     "name": "v27 p.5: specification 1.2 writes version 1, not 1.2",
     "line": "CEF:1.2|Security|threatmanager|1.0|100|worm successfully stopped|10|src=10.0.0.1",
     "fault": "ErrVersion",
+    "position": 4,
     "version": 0,
     "header": ["", "", "", "", "", ""]
   },
@@ -161,6 +164,7 @@
     "name": "v27 p.8: the format template, whose Version is no integer",
     "line": "CEF:Version|Device Vendor|Device Product|Device Version|Device Event Class ID|Name|Severity|",
     "fault": "ErrVersion",
+    "position": 4,
     "version": 0,
     "header": ["", "", "", "", "", ""]
   },
@@ -177,6 +181,7 @@
     "name": "v27 p.5: a version of five digits, refused as the README states",
     "line": "CEF:10000|Security|threatmanager|1.0|100|worm successfully stopped|10|src=10.0.0.1",
     "fault": "ErrVersion",
+    "position": 4,
     "version": 0,
     "header": ["", "", "", "", "", ""]
   },
@@ -184,6 +189,7 @@
     "name": "v27 p.5: a version with a leading zero, refused as the README states",
     "line": "CEF:01|Security|threatmanager|1.0|100|worm successfully stopped|10|src=10.0.0.1",
     "fault": "ErrVersion",
+    "position": 4,
     "version": 0,
     "header": ["", "", "", "", "", ""]
   },
@@ -200,6 +206,7 @@
     "name": "v27 p.5: the line ends after the version",
     "line": "CEF:1",
     "fault": "ErrIncompleteHeader",
+    "position": 5,
     "version": 1,
     "header": ["", "", "", "", "", ""]
   },
@@ -207,13 +214,16 @@
     "name": "v27 p.5: the pipe after Severity is required",
     "line": "CEF:0|Security|threatmanager|1.0|100|worm successfully stopped|10",
     "fault": "ErrIncompleteHeader",
+    "position": 65,
     "version": 0,
-    "header": ["Security", "threatmanager", "1.0", "100", "worm successfully stopped", "10"]
+    "header": ["Security", "threatmanager", "1.0", "100", "worm successfully stopped", "10"],
+    "severityLevel": {"level": "Very-High", "number": 10, "ok": true}
   },
   {
     "name": "v27 p.5: no pipe after Severity, so the pairs are Severity text",
     "line": "CEF:0|Security|threatmanager|1.0|100|worm successfully stopped|10 src=10.0.0.1 dst=2.1.2.2",
     "fault": "ErrIncompleteHeader",
+    "position": 90,
     "version": 0,
     "header": ["Security", "threatmanager", "1.0", "100", "worm successfully stopped", "10 src=10.0.0.1 dst=2.1.2.2"]
   },
@@ -221,6 +231,7 @@
     "name": "v27 p.7: all of the fields must be present",
     "line": "CEF:0|Security|threatmanager|1.0",
     "fault": "ErrIncompleteHeader",
+    "position": 32,
     "version": 0,
     "header": ["Security", "threatmanager", "1.0", "", "", ""]
   },
@@ -240,6 +251,7 @@
     "name": "v27 p.5: an escaped delimiter is data, so a field is missing",
     "line": "CEF:0|Security\\|threatmanager|1.0|100|worm successfully stopped|10|",
     "fault": "ErrIncompleteHeader",
+    "position": 67,
     "version": 0,
     "header": ["Security|threatmanager", "1.0", "100", "worm successfully stopped", "10", ""]
   },
@@ -442,6 +454,7 @@
     "name": "v27 p.44: a first key with a space is refused",
     "line": "CEF:0|Security|threatmanager|1.0|100|worm successfully stopped|10|Vendorname ProductnameKey=1 src=10.0.0.1",
     "fault": "ErrExtKey",
+    "position": 66,
     "version": 0,
     "header": ["Security", "threatmanager", "1.0", "100", "worm successfully stopped", "10"]
   },
@@ -480,6 +493,7 @@
     "name": "v27 p.8: the extension is key-value pairs",
     "line": "CEF:0|Security|threatmanager|1.0|100|worm successfully stopped|10|worm successfully stopped",
     "fault": "ErrExtKey",
+    "position": 66,
     "version": 0,
     "header": ["Security", "threatmanager", "1.0", "100", "worm successfully stopped", "10"]
   },
@@ -487,6 +501,7 @@
     "name": "v27 p.8: a key is not empty",
     "line": "CEF:0|Security|threatmanager|1.0|100|worm successfully stopped|10|=10.0.0.1 dst=2.1.2.2",
     "fault": "ErrExtKey",
+    "position": 66,
     "version": 0,
     "header": ["Security", "threatmanager", "1.0", "100", "worm successfully stopped", "10"]
   },
@@ -1020,6 +1035,7 @@
     "name": "Microsoft Learn Sentinel: the logger message, which lacks a field",
     "line": "CEF: 0|Mock-test|MOCK|common=event-format-test|end|TRAFFIC|rt=$common=event-formatted-receive_time",
     "fault": "ErrIncompleteHeader",
+    "position": 98,
     "version": 0,
     "header": ["Mock-test", "MOCK", "common=event-format-test", "end", "TRAFFIC", "rt=$common=event-formatted-receive_time"]
   },
