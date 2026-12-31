@@ -135,8 +135,8 @@ func (e *Event) ExtAt(i int) (ExtPair, bool) {
 	return ExtPair{Key: p.keySpan(), Value: p.valueSpan()}, true
 }
 
-// All yields the key and raw value span of each pair in input order; a range over it
-// allocates nothing.
+// All yields the key and raw value span of each pair that e has when the range starts,
+// in input order; a range over it allocates nothing.
 func (e *Event) All() iter.Seq2[Span, Span] {
 	return func(yield func(Span, Span) bool) {
 		for _, p := range e.pairs {

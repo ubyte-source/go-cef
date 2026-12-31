@@ -107,9 +107,13 @@ func TestEventReadersShareAnEvent(t *testing.T) {
 }
 
 func TestEventAllFollowsTheInputAndStops(t *testing.T) {
-	e := parsed(t, testEvent)
+	var e Event
+	pairs := e.All()
+	if err := e.Parse([]byte(testEvent), MaxExtensions); err != nil {
+		t.Fatalf("Parse = %v, want nil", err)
+	}
 	var got []string
-	for k, v := range e.All() {
+	for k, v := range pairs {
 		got = append(got, e.Text(k)+"="+e.Text(v))
 		if len(got) == 2 {
 			break
