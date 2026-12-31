@@ -292,7 +292,7 @@ a `*Event` or an Event it can address.
 ### Benchmarks
 
 Medians of ten runs of `go test -run '^$' -bench . -benchmem -benchtime 300ms -count 10` with Go
-1.27.2 on linux/amd64, an Intel Xeon Gold 6442Y pinned to 4 cores, default build, no PGO.
+1.27.5 on linux/amd64, an Intel Xeon Gold 6442Y pinned to 4 cores, default build, no PGO.
 `EventParse` parses into a warm Event: `Pairs58`, `Pairs106` and `Pairs171` are events of that many
 pairs, `EqualsRun` a value of 3000 bytes that holds 1000 `=`, and `EscapedPipes` a header field of
 1000 escaped pipes. `EventExtString` looks up the first, a middle and the last of 17 pairs and a
@@ -302,73 +302,73 @@ the ones that return a new string, byte slice or Event by design.
 
 | Benchmark | Time [ns/op] | Throughput [MB/s] | Allocated [B/op] | Allocations [allocs/op] |
 |-----------|-------------:|------------------:|-----------------:|------------------------:|
-| `EventParse/Minimal` | 28.4 | 1412 | 0 | 0 |
-| `EventParse/HeaderOnly` | 25.2 | 1431 | 0 | 0 |
-| `EventParse/CiscoASA` | 139 | 1156 | 0 | 0 |
-| `EventParse/PaloAlto` | 153 | 1229 | 0 | 0 |
-| `EventParse/Escaped` | 102 | 1328 | 0 | 0 |
-| `EventParse/Pairs58` | 660 | 1466 | 0 | 0 |
-| `EventParse/Pairs106` | 1156 | 1521 | 0 | 0 |
-| `EventParse/Pairs171` | 1752 | 1644 | 0 | 0 |
-| `EventParse/EqualsRun` | 8478 | 358 | 0 | 0 |
-| `EventParse/EscapedPipes` | 682 | 2959 | 0 | 0 |
-| `EventAccessors` | 2.51 | | 0 | 0 |
-| `EventExt` | 6.84 | | 0 | 0 |
-| `EventExtString/key0` | 12.8 | | 0 | 0 |
-| `EventExtString/key8` | 7.71 | | 0 | 0 |
-| `EventExtString/key16` | 7.03 | | 0 | 0 |
-| `EventExtString/missing` | 13.0 | | 0 | 0 |
-| `EventExtAt` | 73.7 | | 0 | 0 |
-| `EventAll` | 118 | | 0 | 0 |
-| `EventBytes` | 1.45 | | 0 | 0 |
-| `EventText` | 12.2 | | 8 | 1 |
-| `EventAppendBytes` | 3.10 | | 0 | 0 |
-| `EventSeverityLevel/7` | 2.25 | | 0 | 0 |
-| `EventSeverityLevel/0` | 2.26 | | 0 | 0 |
-| `EventSeverityLevel/High` | 2.54 | | 0 | 0 |
-| `EventSeverityLevel/Very-High` | 3.67 | | 0 | 0 |
-| `EventSeverityLevel/bogus` | 2.53 | | 0 | 0 |
-| `LevelString` | 1.22 | | 0 | 0 |
-| `UnescapeHeader/Clean` | 5.01 | 9981 | 0 | 0 |
-| `UnescapeHeader/Typical` | 38.8 | 1339 | 0 | 0 |
-| `UnescapeHeader/Dense` | 842 | 1217 | 0 | 0 |
-| `UnescapeExtValue/Clean` | 5.08 | 9845 | 0 | 0 |
-| `UnescapeExtValue/Typical` | 37.8 | 1375 | 0 | 0 |
-| `UnescapeExtValue/Dense` | 847 | 1210 | 0 | 0 |
-| `AppendEscapedHeader/Clean` | 24.6 | 2033 | 0 | 0 |
-| `AppendEscapedHeader/Escaped` | 30.6 | 1242 | 0 | 0 |
-| `AppendEscapedExtValue/Clean` | 23.0 | 2173 | 0 | 0 |
-| `AppendEscapedExtValue/Escaped` | 36.3 | 1270 | 0 | 0 |
-| `ValidKey` | 15.2 | | 0 | 0 |
+| `EventParse/Minimal` | 25.7 | 1556 | 0 | 0 |
+| `EventParse/HeaderOnly` | 24.7 | 1458 | 0 | 0 |
+| `EventParse/CiscoASA` | 136 | 1188 | 0 | 0 |
+| `EventParse/PaloAlto` | 151 | 1247 | 0 | 0 |
+| `EventParse/Escaped` | 103 | 1311 | 0 | 0 |
+| `EventParse/Pairs58` | 675 | 1433 | 0 | 0 |
+| `EventParse/Pairs106` | 1142 | 1541 | 0 | 0 |
+| `EventParse/Pairs171` | 1738 | 1659 | 0 | 0 |
+| `EventParse/EqualsRun` | 8518 | 357 | 0 | 0 |
+| `EventParse/EscapedPipes` | 691 | 2919 | 0 | 0 |
+| `EventAccessors` | 2.49 | | 0 | 0 |
+| `EventExt` | 7.52 | | 0 | 0 |
+| `EventExtString/key0` | 12.0 | | 0 | 0 |
+| `EventExtString/key8` | 6.79 | | 0 | 0 |
+| `EventExtString/key16` | 6.73 | | 0 | 0 |
+| `EventExtString/missing` | 12.0 | | 0 | 0 |
+| `EventExtAt` | 75.3 | | 0 | 0 |
+| `EventAll` | 130 | | 0 | 0 |
+| `EventBytes` | 1.49 | | 0 | 0 |
+| `EventText` | 13.2 | | 8 | 1 |
+| `EventAppendBytes` | 3.32 | | 0 | 0 |
+| `EventSeverityLevel/7` | 2.38 | | 0 | 0 |
+| `EventSeverityLevel/0` | 2.18 | | 0 | 0 |
+| `EventSeverityLevel/High` | 2.58 | | 0 | 0 |
+| `EventSeverityLevel/Very-High` | 3.13 | | 0 | 0 |
+| `EventSeverityLevel/bogus` | 2.82 | | 0 | 0 |
+| `LevelString` | 1.25 | | 0 | 0 |
+| `UnescapeHeader/Clean` | 5.00 | 10002 | 0 | 0 |
+| `UnescapeHeader/Typical` | 38.8 | 1342 | 0 | 0 |
+| `UnescapeHeader/Dense` | 931 | 1100 | 0 | 0 |
+| `UnescapeExtValue/Clean` | 5.08 | 9851 | 0 | 0 |
+| `UnescapeExtValue/Typical` | 38.1 | 1365 | 0 | 0 |
+| `UnescapeExtValue/Dense` | 939 | 1091 | 0 | 0 |
+| `AppendEscapedHeader/Clean` | 21.2 | 2354 | 0 | 0 |
+| `AppendEscapedHeader/Escaped` | 29.8 | 1275 | 0 | 0 |
+| `AppendEscapedExtValue/Clean` | 20.9 | 2390 | 0 | 0 |
+| `AppendEscapedExtValue/Escaped` | 34.2 | 1344 | 0 | 0 |
+| `ValidKey` | 14.9 | | 0 | 0 |
 | `EventClone/10` | 155 | | 464 | 3 |
-| `EventClone/58` | 550 | | 2176 | 3 |
-| `EventCloneTo/10` | 26.2 | | 0 | 0 |
-| `EventCloneTo/58` | 75.9 | | 0 | 0 |
-| `EventAppendText` | 32.6 | | 0 | 0 |
-| `EventMarshalText` | 71.4 | | 112 | 1 |
-| `EventUnmarshalText` | 91.7 | | 0 | 0 |
-| `EventReset` | 1.87 | | 0 | 0 |
-| `EventString` | 215 | | 288 | 1 |
-| `ExtPairString` | 54.9 | | 24 | 1 |
-| `SpanString` | 33.2 | | 16 | 1 |
-| `SpanLen` | 0.639 | | 0 | 0 |
-| `VersionString/1` | 2.22 | | 0 | 0 |
-| `VersionString/9999` | 15.4 | | 4 | 1 |
-| `ParseErrorError` | 34.2 | | 48 | 1 |
+| `EventClone/58` | 531 | | 2176 | 3 |
+| `EventCloneTo/10` | 26.4 | | 0 | 0 |
+| `EventCloneTo/58` | 78.8 | | 0 | 0 |
+| `EventAppendText` | 29.4 | | 0 | 0 |
+| `EventMarshalText` | 70.5 | | 112 | 1 |
+| `EventUnmarshalText` | 91.8 | | 0 | 0 |
+| `EventReset` | 1.89 | | 0 | 0 |
+| `EventString` | 229 | | 288 | 1 |
+| `ExtPairString` | 55.1 | | 24 | 1 |
+| `SpanString` | 33.7 | | 16 | 1 |
+| `SpanLen` | 0.655 | | 0 | 0 |
+| `VersionString/1` | 2.13 | | 0 | 0 |
+| `VersionString/9999` | 15.7 | | 4 | 1 |
+| `ParseErrorError` | 33.2 | | 48 | 1 |
 | `ParseErrorUnwrap` | 1.01 | | 0 | 0 |
 | `ConstErrorError` | 1.62 | | 0 | 0 |
-| `WordAt/Own` | | | 0 | 0 |
-| `WordAt/Library` | | | 0 | 0 |
-| `SkipSpaces/Own` | | | 0 | 0 |
-| `SkipSpaces/Library` | | | 0 | 0 |
-| `OddBackslashes/Own` | | | 0 | 0 |
-| `OddBackslashes/Library` | | | 0 | 0 |
-| `ClassStart/Own` | | | 0 | 0 |
-| `ClassStart/Library` | | | 0 | 0 |
-| `FoldMatch/Own` | | | 0 | 0 |
-| `FoldMatch/Library` | | | 0 | 0 |
-| `IsLow/Own` | | | 0 | 0 |
-| `IsLow/Library` | | | 0 | 0 |
+| `WordAt/Own` | 128 | | 0 | 0 |
+| `WordAt/Library` | 440 | | 0 | 0 |
+| `SkipSpaces/Own` | 250 | | 0 | 0 |
+| `SkipSpaces/Library` | 332 | | 0 | 0 |
+| `OddBackslashes/Own` | 211 | | 0 | 0 |
+| `OddBackslashes/Library` | 344 | | 0 | 0 |
+| `ClassStart/Own` | 240 | | 0 | 0 |
+| `ClassStart/Library` | 948 | | 0 | 0 |
+| `FoldMatch/Own` | 14.2 | | 0 | 0 |
+| `FoldMatch/Library` | 42.0 | | 0 | 0 |
+| `IsLow/Own` | 16.1 | | 0 | 0 |
+| `IsLow/Library` | 35.5 | | 0 | 0 |
 
 ### Other Go CEF parsers
 
