@@ -2,6 +2,7 @@ package cef
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,9 +12,11 @@ import (
 	"io/fs"
 	"maps"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,44 +24,43 @@ import (
 	"testing"
 )
 
-func TestMaxExtensionsIsTheDocumentedDefault(t *testing.T) {
-	if MaxExtensions != 256 {
-		t.Fatalf("MaxExtensions = %d, want 256", MaxExtensions)
-	}
-}
-
 // limitTables are the limits tables of the documents: README's and SECURITY's.
 func limitTables() map[string]string {
 	return map[string]string{"README.md": "## Operational limits", "SECURITY.md": "## Known Limits"}
 }
 
-// limitProbes maps the parameter of each row of the limits tables to the tests that
-// pin its value at the bound and one past it.
-func limitProbes() map[string][]string {
-	return map[string][]string{
-		"Pairs per `Parse`": {
-			"TestEventParseLimitsThePairs", "TestEventParseExtensionsOverflowKeepsThePairsBefore",
-		},
-		"`MaxExtensions`": {
-			"TestMaxExtensionsIsTheDocumentedDefault", "TestEventParseReadsLargeEvents", "TestEventAppendTextFails",
-			"TestEventUnmarshalTextTakesMaxExtensionsPairs",
-		},
-		"Pair storage": {
-			"TestEventGrowPairsDoublesUpToTheLimit", "TestEventGrowPairsFirstTakesTheStartOrALowerLimit",
-			"TestEventParseKeepsThePairStorage", "TestEventParseAllocs", "TestEventCloneToSizesThePairsToTheCopy",
-		},
-		"Input length": {
-			"TestExceedsSpansAtTheBound", "TestEventParseReadsAnInputAtTheBound",
+// limitProbe is what pins a row of the limits tables: the words that start its value in
+// both, and the tests that pin that value at the bound and one past it.
+type limitProbe struct {
+	value string
+	tests []string
+}
+
+// limitProbes maps the parameter of each row of the limits tables to its probe.
+func limitProbes() map[string]limitProbe {
+	return map[string]limitProbe{
+		"Pairs per `Parse`": {"the caller's `maxExtensions`", []string{"TestEventParseLimitsThePairs"}},
+		"`MaxExtensions`": {"256 |", []string{
+			"TestEventUnmarshalTextTakesMaxExtensionsPairs", "TestEventAppendTextFails",
+		}},
+		"Pair storage": {"16 bytes a pair: 16 pairs, or the limit when lower, then twice as many, at least 16, up " +
+			"to the limit; a copy grows it to the pair count of its source |", []string{
+			"TestEventGrowPairsDoublesUpToTheLimit", "TestEventParseKeepsThePairStorage", "TestEventParseAllocs",
+			"TestEventCloneToSizesThePairsToTheCopy",
+		}},
+		"Input length": {"4294967295 bytes |", []string{
+			"TestEventParseReadsAnInputAtTheBound", "TestEventParseReadsAnInputOfTheLargestInt",
 			"TestEventParseRefusesAnInputPastTheBound",
-		},
-		"Version token": {"TestEventParseVersionToken"},
-		"Owned bytes of `CloneTo` and `UnmarshalText`": {
+		}},
+		"Version token": {"1 to 4 digits without a leading zero, 0 to 9999 |", []string{
+			"TestEventParseVersionToken", "TestEventParseReadsTheStandardExamples",
+		}},
+		"Owned bytes of `CloneTo` and `UnmarshalText`": {"64 KiB kept", []string{
 			"TestEventCloneToDropsLargeOwnedBytes", "TestEventUnmarshalTextReusesOwnedBytes",
-		},
-		"Work per input": {
-			"TestEventParseCostIsLinear", "TestUnescapeHeaderCostIsLinear", "TestUnescapeExtValueCostIsLinear",
-			"TestAppendEscapedHeaderCostIsLinear", "TestAppendEscapedExtValueCostIsLinear",
-		},
+		}},
+		"Work per input": {"linear in the input |", []string{
+			"TestEventParseCostIsLinear", "TestUnescapeCostIsLinear", "TestAppendEscapedCostIsLinear",
+		}},
 	}
 }
 
@@ -235,18 +237,22 @@ func limitRows(t *testing.T) map[string]string {
 	return rows
 }
 
-// checkLimitProbes fails t on a row of rows without a probe, and on a probe that is no
-// test of tests or belongs to no row.
+// checkLimitProbes fails t on a row of rows without a probe or with another value in a
+// table, and on a probe that is no test of tests or belongs to no row.
 func checkLimitProbes(t *testing.T, rows map[string]string, tests map[string]bool) {
 	t.Helper()
 	probes := limitProbes()
-	for param := range rows {
-		if len(probes[param]) == 0 {
+	for param, row := range rows {
+		probe := probes[param]
+		if len(probe.tests) == 0 {
 			t.Errorf("the limits row %q has no probe, want the tests that pin it", param)
 		}
+		if strings.Count(row, "| "+param+" | "+probe.value) != len(limitTables()) {
+			t.Errorf("the limits rows %q, want the value %q in each table", row, probe.value)
+		}
 	}
-	for param, names := range probes {
-		for _, name := range names {
+	for param, probe := range probes {
+		for _, name := range probe.tests {
 			if !tests[name] || !strings.HasPrefix(name, "Test") || rows[param] == "" {
 				t.Errorf("the probe %s of %q is no test of a row, want both", name, param)
 			}
@@ -259,6 +265,56 @@ func TestMaxExtensionsAndEveryOtherLimitHaveARowAndAProbe(t *testing.T) {
 	tests, consts := packageDecls(t)
 	checkLimitProbes(t, rows, tests)
 	checkLimitConstants(t, rows, consts)
+}
+
+// corpusLine is one line of a testdata file, named by its file and line number.
+type corpusLine struct {
+	name string
+	line []byte
+}
+
+// corpusLines returns every non-empty line of the .cef files under testdata.
+func corpusLines(t *testing.T) []corpusLine {
+	t.Helper()
+	root, err := os.OpenRoot("testdata")
+	if err != nil {
+		t.Fatalf("OpenRoot(testdata) = %v, want nil", err)
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			t.Errorf("Close() of testdata = %v, want nil", closeErr)
+		}
+	}()
+	var lines []corpusLine
+	err = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() || filepath.Ext(path) != ".cef" {
+			return walkErr
+		}
+		data, readErr := root.ReadFile(path)
+		if readErr != nil {
+			return fmt.Errorf("reading %s: %w", path, readErr)
+		}
+		lines = append(lines, fileLines(path, data)...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir(testdata) = %v, want nil", err)
+	}
+	if len(lines) == 0 {
+		t.Fatalf("testdata = %d .cef lines, want the vendor corpus", len(lines))
+	}
+	return lines
+}
+
+// fileLines returns the non-empty lines of data, named by path and line number.
+func fileLines(path string, data []byte) []corpusLine {
+	var lines []corpusLine
+	for i, line := range bytes.Split(data, []byte("\n")) {
+		if len(line) > 0 {
+			lines = append(lines, corpusLine{name: path + ":" + strconv.Itoa(i+1), line: line})
+		}
+	}
+	return lines
 }
 
 func TestEventParseMatchesTheReferenceOnTheCorpus(t *testing.T) {
@@ -288,7 +344,8 @@ type conformanceLevel struct {
 }
 
 // conformanceCase is one case of a conformance file of testdata: an input and the
-// event, decoded, that Parse reads from it, the fault named by its sentinel.
+// event, decoded, that Parse reads from it, the fault named by its sentinel, at its
+// position.
 type conformanceCase struct {
 	SeverityLevel *conformanceLevel `json:"severityLevel"`
 	Name          string            `json:"name"`
@@ -297,6 +354,7 @@ type conformanceCase struct {
 	Header        []string          `json:"header"`
 	Pairs         [][]string        `json:"pairs"`
 	Version       int               `json:"version"`
+	Position      int               `json:"position"`
 }
 
 // testConformance parses the line of each case of the conformance file name and
@@ -375,15 +433,18 @@ func conformanceFaults() map[string]error {
 	return map[string]error{
 		"": nil, "ErrEmpty": ErrEmpty, "ErrPrefix": ErrPrefix, "ErrVersion": ErrVersion,
 		"ErrIncompleteHeader": ErrIncompleteHeader, "ErrExtKey": ErrExtKey,
-		"ErrExtOverflow": ErrExtOverflow, "ErrInputTooLarge": ErrInputTooLarge,
 	}
 }
 
 // conformanceDiff returns the first difference between what Parse gave, e and err,
 // decoded, and the case want, or "" when they agree.
 func conformanceDiff(e *Event, err error, want *conformanceCase) string {
-	if sentinel, ok := conformanceFaults()[want.Fault]; !ok || !errors.Is(err, sentinel) {
-		return fmt.Sprintf("error %v, want %s", err, want.Fault)
+	sentinel, ok := conformanceFaults()[want.Fault]
+	if !ok {
+		return fmt.Sprintf("fault %q, want the name of a sentinel", want.Fault)
+	}
+	if diff := faultDiff(err, &refEvent{err: sentinel, pos: want.Position}); diff != "" {
+		return diff
 	}
 	if got := int(e.Version()); got != want.Version {
 		return fmt.Sprintf("Version() = %d, want %d", got, want.Version)
@@ -412,115 +473,45 @@ func TestEventParseVersionToken(t *testing.T) {
 	for _, tc := range []struct {
 		input   string
 		err     error
-		pos     uint32
-		version Version
+		pos     int
+		version int
 	}{
-		{"CEF:0|V|P|1|C|N|5|", nil, 0, 0},
-		{"CEF:1|V|P|1|C|N|5|", nil, 0, 1},
-		{"CEF:   9999|V|P|1|C|N|5|", nil, 0, 9999},
-		{"CEF:10000|V|P|1|C|N|5|", ErrVersion, 4, 0},
-		{"CEF:123456789|", ErrVersion, 4, 0},
-		{"CEF:01|V|P|1|C|N|5|", ErrVersion, 4, 0},
-		{"CEF:0.1|V|P|1|C|N|5|", ErrVersion, 4, 0},
-		{"CEF:1x|V|P|1|C|N|5|", ErrVersion, 4, 0},
-		{"CEF:0 |V|P|1|C|N|5|", ErrVersion, 4, 0},
-		{"CEF:1:|V|P|1|C|N|5|", ErrVersion, 4, 0},
-		{"CEF::|V|P|1|C|N|5|", ErrVersion, 4, 0},
+		{"CEF:   9999|", ErrIncompleteHeader, 12, 9999},
+		{"CEF:0 |", ErrVersion, 4, 0},
+		{"CEF:1:|", ErrVersion, 4, 0},
+		{"CEF:1}|", ErrVersion, 4, 0},
+		{"CEF:+1|", ErrVersion, 4, 0},
+		{"CEF:\t1|", ErrVersion, 4, 0},
 		{"CEF:  x|", ErrVersion, 6, 0},
-		{"CEF:|V|P|1|C|N|5|", ErrVersion, 4, 0},
 		{"CEF:", ErrVersion, 4, 0},
-		{"CEF:   ", ErrVersion, 7, 0},
-		{"CEF:12", ErrIncompleteHeader, 6, 12},
-		{"CEF:7|", ErrIncompleteHeader, 6, 7},
+		{"CEF:  ", ErrVersion, 6, 0},
 	} {
 		var e Event
 		err := e.Parse([]byte(tc.input), MaxExtensions)
-		if tc.err == nil {
-			if err != nil {
-				t.Errorf("Parse(%q) = %v, want nil", tc.input, err)
-			}
-		} else if pe := asParseError(err); pe == nil || !errors.Is(err, tc.err) || pe.Position != tc.pos {
-			t.Errorf("Parse(%q) = %v, want %v at byte %d", tc.input, err, tc.err, tc.pos)
-		}
-		if e.Version() != tc.version {
-			t.Errorf("Parse(%q): Version() = %d, want %d", tc.input, e.Version(), tc.version)
+		if diff := faultDiff(err, &refEvent{err: tc.err, pos: tc.pos}); diff != "" || int(e.Version()) != tc.version {
+			t.Errorf("Parse(%q): %s, Version() = %d, want %d", tc.input, diff, e.Version(), tc.version)
 		}
 	}
 }
 
-func TestEventParseNeedsTheSeventhPipe(t *testing.T) {
-	input := []byte("CEF:0|V|P|1|C|N|5 src=1.2.3.4")
-	var e Event
-	err := e.Parse(input, MaxExtensions)
-	if pe := asParseError(err); pe == nil || !errors.Is(err, ErrIncompleteHeader) ||
-		int(pe.Position) != len(input) {
-		t.Fatalf("Parse(%q) = %v, want ErrIncompleteHeader at byte %d", input, err, len(input))
-	}
-	if e.HeaderComplete() {
-		t.Errorf("Parse(%q): HeaderComplete() = true, want false", input)
-	}
-	if got := e.Text(e.Name()); got != "N" {
-		t.Errorf("Parse(%q): Name() = %q, want %q", input, got, "N")
-	}
-	if got := e.Text(e.Severity()); got != "5 src=1.2.3.4" {
-		t.Errorf("Parse(%q): Severity() = %q, want the rest of the input", input, got)
-	}
-}
-
-func TestEventParseHeaderEscapes(t *testing.T) {
-	for _, tc := range []struct {
-		input string
-		name  string
-		sev   string
-	}{
-		{`CEF:0|V|P|1|C|a\|b|5|`, `a\|b`, "5"},
-		{`CEF:0|V|P|1|C|a\\|5|`, `a\\`, "5"},
-		{`CEF:0|V|P|1|C|a\\\|b|5|`, `a\\\|b`, "5"},
-		{`CEF:0|V|P|1|C|\|\|\||5|`, `\|\|\|`, "5"},
-		{`CEF:0|V|P|1|C|x=y\n|5|`, `x=y\n`, "5"},
-	} {
-		var e Event
-		if err := e.Parse([]byte(tc.input), MaxExtensions); err != nil {
-			t.Fatalf("Parse(%q) = %v, want nil", tc.input, err)
-		}
-		if got := e.Text(e.Name()); got != tc.name {
-			t.Errorf("Parse(%q): Name() = %q, want %q", tc.input, got, tc.name)
-		}
-		if got := e.Text(e.Severity()); got != tc.sev {
-			t.Errorf("Parse(%q): Severity() = %q, want %q", tc.input, got, tc.sev)
-		}
-	}
-}
-
-func TestEventParseHeaderEndsInAnEscape(t *testing.T) {
-	for _, name := range []string{`N\|`, `N\|\`, `N\|\\`, `N\|\|`, `N\|\\\`} {
-		input := []byte("CEF:0|V|P|1|C|" + name)
-		var e Event
-		err := e.Parse(input, MaxExtensions)
-		if pe := asParseError(err); pe == nil || !errors.Is(err, ErrIncompleteHeader) ||
-			int(pe.Position) != len(input) {
-			t.Errorf("Parse(%q) = %v, want ErrIncompleteHeader at byte %d", input, err, len(input))
-		}
-		if got := e.Text(e.Name()); got != name {
-			t.Errorf("Parse(%q): Name() = %q, want %q", input, got, name)
-		}
-	}
-}
-
-// headerBodies returns every text of up to 8 bytes over 'a', '|' and '\', and texts
-// of 9 to 17 bytes with one '|', 'a' or `\|` among 'a' or '|' at each place.
+// headerBodies returns every text of up to 8 bytes over '}', '|' and '\', and texts of
+// 9 to 17 with one '|', '{' or `\|` among 0xfc or '|' at each place, or '|' turned by 1
+// to 7 bits: '{' and '}' are one from '|', 0xfc and the turned ones differ in bits.
 func headerBodies() []string {
 	bodies, level := []string{""}, []string{""}
 	for range 8 {
 		next := make([]string, 0, 3*len(level))
 		for _, s := range level {
-			next = append(next, s+"a", s+"|", s+`\`)
+			next = append(next, s+"}", s+"|", s+`\`)
 		}
 		bodies, level = append(bodies, next...), next
 	}
 	for n := 9; n <= 17; n++ {
+		for turn := 1; turn < 8; turn++ {
+			bodies = append(bodies, string(bytes.Repeat([]byte{bits.RotateLeft8('|', turn)}, n)))
+		}
 		for k := range n {
-			for _, tc := range [...]struct{ fill, at string }{{"a", "|"}, {"|", "a"}, {"a", `\|`}, {"|", `\|`}} {
+			for _, tc := range [...]struct{ fill, at string }{{"\xfc", "|"}, {"|", "{"}, {"\xfc", `\|`}, {"|", `\|`}} {
 				b := []byte(strings.Repeat(tc.fill, n))
 				copy(b[k:], tc.at)
 				bodies = append(bodies, string(b))
@@ -531,37 +522,35 @@ func headerBodies() []string {
 }
 
 func TestEventParseMatchesTheReferenceAtEachLane(t *testing.T) {
-	for _, prefix := range []string{"CEF:0|", "CEF:10|", "CEF:100|", "CEF: 1000|"} {
-		for _, body := range headerBodies() {
-			input := []byte(prefix + body)
-			var e Event
-			err := e.Parse(input, MaxExtensions)
-			if diff := eventDiff(&e, err, refParse(input, MaxExtensions)); diff != "" {
-				t.Fatalf("Parse(%q): %s", input, diff)
-			}
+	const prefix, after = "CEF:0|", "||||||||" // after is past the input's end
+	for _, body := range headerBodies() {
+		input := []byte(prefix + body + after)[:len(prefix+body)]
+		var e Event
+		err := e.Parse(input, MaxExtensions)
+		if diff := eventDiff(&e, err, refParse(input, MaxExtensions)); diff != "" {
+			t.Fatalf("Parse(%q): %s", input, diff)
 		}
 	}
 }
 
+// filled returns an Event that holds an event with a version, six fields and a pair.
+func filled(t *testing.T) *Event {
+	t.Helper()
+	e := new(Event)
+	if err := e.Parse([]byte("CEF:7|V|P|1|C|N|5|a=1"), MaxExtensions); err != nil {
+		t.Fatalf("Parse of the event before = %v, want nil", err)
+	}
+	return e
+}
+
 func TestEventParseFaultsAtThePrefix(t *testing.T) {
-	for _, tc := range []struct {
-		input string
-		err   error
-	}{
-		{"", ErrEmpty},
-		{"C", ErrPrefix},
-		{"cef:0|V|P|1|C|N|5|", ErrPrefix},
-		{"<134>CEF:0|V|P|1|C|N|5|", ErrPrefix},
-		{testMsgHelloWorld, ErrPrefix},
+	want := &refEvent{err: ErrPrefix}
+	for _, text := range []string{
+		" \r\n", "CEF", " CEF:0|V|P|1|C|N|5|", "\nCEF:0|V|P|1|C|N|5|", "\ufeffCEF:0|V|P|1|C|N|5|",
 	} {
-		var e Event
-		err := e.Parse([]byte(tc.input), MaxExtensions)
-		if pe := asParseError(err); pe == nil || !errors.Is(err, tc.err) || pe.Position != 0 {
-			t.Errorf("Parse(%q) = %v, want %v at byte 0", tc.input, err, tc.err)
-		}
-		if e.HeaderComplete() || e.Version() != 0 || e.ExtCount() != 0 {
-			t.Errorf("Parse(%q): HeaderComplete %t, Version %d, ExtCount %d, want the zero event",
-				tc.input, e.HeaderComplete(), e.Version(), e.ExtCount())
+		e, input := filled(t), []byte(text + ":0|V|P|1|C|N|5|")[:len(text)]
+		if diff := eventDiff(e, e.Parse(input, MaxExtensions), want); diff != "" {
+			t.Errorf("Parse(%q) after an event: %s", text, diff)
 		}
 	}
 }
@@ -576,10 +565,8 @@ func TestEventParseLimitsThePairs(t *testing.T) {
 	}{
 		{-1, 0, first},
 		{0, 0, first},
-		{1, 1, first + len("a=1 ")},
 		{2, 2, first + len("a=1 b=2 ")},
 		{3, 3, -1},
-		{256, 3, -1},
 	} {
 		var e Event
 		err := e.Parse(input, tc.limit)
@@ -598,31 +585,11 @@ func TestEventParseLimitsThePairs(t *testing.T) {
 	}
 }
 
-func TestEventParseReadsLargeEvents(t *testing.T) {
-	for _, n := range []int{58, 106, 171, 256} {
-		line := pairsLine(n)
-		var e Event
-		err := e.Parse(line, MaxExtensions)
-		if diff := eventDiff(&e, err, refParse(line, 256)); diff != "" || e.ExtCount() != n {
-			t.Errorf("Parse(pairsLine(%d)): %s, ExtCount() = %d, want %d pairs", n, diff, e.ExtCount(), n)
-		}
-	}
-	line := pairsLine(257)
-	var e Event
-	err := e.Parse(line, MaxExtensions)
-	if diff := eventDiff(&e, err, refParse(line, 256)); diff != "" || !errors.Is(err, ErrExtOverflow) {
-		t.Errorf("Parse(pairsLine(257)) = %v, %s, want ErrExtOverflow with 256 pairs", err, diff)
-	}
-}
-
 func TestEventParseKeepsThePairStorage(t *testing.T) {
 	var e Event
 	line := pairsLine(171)
 	if err := e.Parse(line, MaxExtensions); err != nil {
 		t.Fatalf("Parse(pairsLine(171)) = %v, want nil", err)
-	}
-	if got := cap(e.pairs); got > 256 {
-		t.Errorf("pair storage = %d pairs, want at most the limit 256", got)
 	}
 	storage, first := cap(e.pairs), &e.pairs[0]
 	if err := e.Parse(line, 200); err != nil {
@@ -637,22 +604,6 @@ func TestEventParseKeepsThePairStorage(t *testing.T) {
 	}
 }
 
-func TestExceedsSpansAtTheBound(t *testing.T) {
-	if strconv.IntSize < 64 {
-		t.Skip("an int of 32 bits cannot hold the bound")
-	}
-	bound := uint64(4294967295)
-	if exceedsSpans(int(bound)) {
-		t.Errorf("exceedsSpans(%d) = true, want false", bound)
-	}
-	if !exceedsSpans(int(bound + 1)) {
-		t.Errorf("exceedsSpans(%d) = false, want true", bound+1)
-	}
-	if got := exceedsSpans(0); got {
-		t.Errorf("exceedsSpans(0) = %t, want false", got)
-	}
-}
-
 // mappedZeros returns size mapped zero bytes, unmapped when t ends, or skips t where
 // an int or the system cannot hold them.
 func mappedZeros(t *testing.T, size uint64) []byte {
@@ -661,7 +612,7 @@ func mappedZeros(t *testing.T, size uint64) []byte {
 		t.Skipf("an int of %d bits cannot hold %d bytes", strconv.IntSize, size)
 		return nil
 	}
-	input, err := syscall.Mmap(-1, 0, int(size), syscall.PROT_READ,
+	input, err := syscall.Mmap(-1, 0, int(size), syscall.PROT_READ|syscall.PROT_WRITE,
 		syscall.MAP_ANON|syscall.MAP_PRIVATE|syscall.MAP_NORESERVE)
 	if err != nil {
 		t.Skipf("mapping %d bytes: %v", size, err)
@@ -675,49 +626,69 @@ func mappedZeros(t *testing.T, size uint64) []byte {
 }
 
 func TestEventParseReadsAnInputAtTheBound(t *testing.T) {
-	input := mappedZeros(t, math.MaxUint32)
+	input, text := mappedZeros(t, math.MaxUint32), testHeaderOnly+"k="
+	copy(input, text)
 	var e Event
 	err := e.Parse(input, MaxExtensions)
-	if pe := asParseError(err); pe == nil || !errors.Is(err, ErrPrefix) || pe.Position != 0 {
-		t.Errorf("Parse(%d zero bytes) = %v, want ErrPrefix at byte 0", len(input), err)
+	p, _ := e.ExtAt(0)
+	if err != nil || int(p.Value.Start) != len(text) || p.Value.End != 4294967295 {
+		t.Errorf("Parse(%d bytes) = %v, value %v, want nil and a value to byte 4294967295", len(input), err, p.Value)
+	}
+}
+
+// TestEventParseReadsAnInputOfTheLargestInt parses inputs whose last word ends past the
+// largest int of a 32-bit build.
+func TestEventParseReadsAnInputOfTheLargestInt(t *testing.T) {
+	if strconv.IntSize > 32 {
+		t.Skip("an int of 64 bits holds a position past every input")
+	}
+	for name, ends := range map[string][2]string{
+		"word at a time": {"CEF:100|", ""}, "last byte": {"CEF:0|", ""}, "escaped pipe": {`CEF:0|\|`, `\|`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			input := mappedZeros(t, math.MaxInt32)
+			copy(input, ends[0])
+			copy(input[len(input)-len(ends[1]):], ends[1])
+			var e Event
+			err := e.Parse(input, MaxExtensions)
+			if diff := faultDiff(err, &refEvent{err: ErrIncompleteHeader, pos: math.MaxInt32}); diff != "" {
+				t.Errorf("Parse(%d bytes): %s", len(input), diff)
+			}
+		})
 	}
 }
 
 func TestEventParseRefusesAnInputPastTheBound(t *testing.T) {
-	input := mappedZeros(t, math.MaxUint32+1)
-	var e Event
-	err := e.Parse(input, MaxExtensions)
-	if pe := asParseError(err); pe == nil || !errors.Is(err, ErrInputTooLarge) || pe.Position != 0 {
-		t.Errorf("Parse(%d bytes) = %v, want ErrInputTooLarge at byte 0", len(input), err)
+	input, want := mappedZeros(t, math.MaxUint32+2), &refEvent{err: ErrInputTooLarge}
+	e, u := filled(t), filled(t)
+	if diff := eventDiff(e, e.Parse(input, MaxExtensions), want); diff != "" || e.raw != nil {
+		t.Errorf("Parse(%d bytes) after an event: %s, %d input bytes kept, want none", len(input), diff, len(e.raw))
 	}
-	if e.raw != nil {
-		t.Errorf("Parse(%d bytes) keeps %d input bytes, want none, the zero event", len(input), len(e.raw))
-	}
-	var u Event
-	err = u.UnmarshalText(input)
-	if pe := asParseError(err); pe == nil || !errors.Is(err, ErrInputTooLarge) || pe.Position != 0 {
-		t.Errorf("UnmarshalText(%d bytes) = %v, want ErrInputTooLarge at byte 0", len(input), err)
-	}
-	if got := cap(u.owned); got != 0 || u.raw != nil {
-		t.Errorf("UnmarshalText(%d bytes) = %d owned bytes and %d input bytes, want none, the zero event",
-			len(input), got, len(u.raw))
+	input = input[:len(input)-1]
+	if diff := eventDiff(u, u.UnmarshalText(input), want); diff != "" || u.raw != nil || cap(u.owned) != 0 {
+		t.Errorf("UnmarshalText(%d bytes) after an event: %s, %d input bytes and %d owned bytes kept, want none",
+			len(input), diff, len(u.raw), cap(u.owned))
 	}
 }
 
 func TestEventParseAllocs(t *testing.T) {
-	line := pairsLine(58)
+	line, large := pairsLine(58), pairsLine(171)
 	var warm Event
 	var err error
-	assertAllocs(t, 0, func() { err = warm.Parse(line, MaxExtensions) })
+	assertAllocs(t, 0, func() { err = warm.Parse(line, 58) })
 	if err != nil {
-		t.Errorf("Parse(pairsLine(58)) = %v, want nil", err)
+		t.Errorf("Parse(pairsLine(58), 58) = %v, want nil", err)
 	}
-	bad := []byte("CEF:0|V|P")
-	assertAllocs(t, 1, func() { err = warm.Parse(bad, MaxExtensions) })
-	if !errors.Is(err, ErrIncompleteHeader) {
-		t.Errorf("Parse(%q) = %v, want ErrIncompleteHeader", bad, err)
+	for _, input := range []string{
+		"", "C", "CEF:x", "CEF:0|V|P", testHeaderOnly + "junk", testHeaderOnly + "a=1 b=2",
+	} {
+		bad := []byte(input)
+		var good error
+		assertAllocs(t, 1, func() { good, err = warm.Parse(line, 58), warm.Parse(bad, 1) })
+		if diff := eventDiff(&warm, err, refParse(bad, 1)); diff != "" || err == nil || good != nil {
+			t.Errorf("Parse(pairsLine(58), 58), Parse(%q, 1) = %v, %v, %s, want nil and a fault", bad, good, err, diff)
+		}
 	}
-	large := pairsLine(171)
 	assertAllocs(t, 5, func() {
 		var e Event
 		err = e.Parse(large, MaxExtensions)
@@ -727,56 +698,67 @@ func TestEventParseAllocs(t *testing.T) {
 	}
 }
 
+// TestEventParseCostIsLinear holds the stack to 1 MiB, which a call for each '=' or '|'
+// of the larger inputs would pass.
 func TestEventParseCostIsLinear(t *testing.T) {
-	shapes := map[string]func(n int) []byte{
-		"equals runs": func(n int) []byte {
-			return []byte(testHeaderOnly + "k=" + strings.Repeat("ab=", n))
-		},
-		"long keys": func(n int) []byte {
-			return []byte(testHeaderOnly + "k=v " + strings.Repeat("a", n) + "=x")
-		},
-		"one key": func(n int) []byte { return []byte(testHeaderOnly + strings.Repeat("k", n) + "=v") },
-		"short pairs": func(n int) []byte {
-			return []byte(testHeaderOnly + "k=v" + strings.Repeat(" a=", n))
-		},
-		"invalid keys": func(n int) []byte {
-			return []byte(testHeaderOnly + "k=" + strings.Repeat(" a:b=", n))
-		},
-		"escaped value": func(n int) []byte {
-			return []byte(testHeaderOnly + "k=" + strings.Repeat(`\=\\`, n))
-		},
-		"escaped pipes": func(n int) []byte {
-			return []byte("CEF:0|V|P|1|C|" + strings.Repeat(`\|`, n) + "|5|")
-		},
-		"backslash runs": func(n int) []byte {
-			return []byte("CEF:0|V|P|1|C|" + strings.Repeat(`\\\\\\\|`, n) + "|5|")
-		},
+	defer debug.SetMaxStack(debug.SetMaxStack(1 << 20))
+	shapes := map[string]func(n int) string{
+		"equals runs":    func(n int) string { return testHeaderOnly + "k=" + strings.Repeat("ab=", n) },
+		"long keys":      func(n int) string { return testHeaderOnly + "k=" + strings.Repeat("a", n) + "=x" },
+		"short pairs":    func(n int) string { return testHeaderOnly + "k=v" + strings.Repeat(" a=", n) },
+		"words":          func(n int) string { return testHeaderOnly + "k=" + strings.Repeat(" a", n) },
+		"long name":      func(n int) string { return "CEF:0|V|P|1|C|" + strings.Repeat("a", n) + "|5|" },
+		"escaped pipes":  func(n int) string { return "CEF:0|V|P|1|C|" + strings.Repeat(`a\|`, n) + "|5|" },
+		"backslash runs": func(n int) string { return "CEF:0|V|P|1|C|" + strings.Repeat(`\\\\\\\|`, n) + "|5|" },
 	}
 	for name, shape := range shapes {
-		small, large := shape(4096), shape(4096*costScale)
+		small, large := []byte(shape(4096)), []byte(shape(4096*costScale))
 		var e Event
 		var err error
-		assertCost(t, func() { err = e.Parse(small, 1<<30) }, func() { err = e.Parse(large, 1<<30) }, costScale)
+		assertCost(t, func() { err = e.Parse(small, 1<<30) }, func() { err = e.Parse(large, 1<<30) })
 		if err != nil || t.Failed() {
 			t.Fatalf("shape %s: Parse = %v, failed %t, want nil and a linear cost", name, err, t.Failed())
 		}
 	}
 }
 
+// TestEventParseCostIgnoresTheStorage reads a short event into an Event that keeps the
+// storage of 1<<17 pairs.
+func TestEventParseCostIgnoresTheStorage(t *testing.T) {
+	line := []byte(testHeaderOnly)
+	var fresh, grown Event
+	if err := grown.Parse(pairsLine(1<<17), 1<<17); err != nil {
+		t.Fatalf("Parse(pairsLine(1<<17), 1<<17) = %v, want nil", err)
+	}
+	parse := func(e *Event) func() {
+		return func() {
+			for range 100 {
+				if err := e.Parse(line, MaxExtensions); err != nil {
+					t.Fatalf("Parse(%q) = %v, want nil", line, err)
+				}
+			}
+		}
+	}
+	assertCost(t, parse(&fresh), parse(&grown))
+}
+
 func FuzzEventParse(f *testing.F) {
+	const after = "=|||||||| b=" // past the end of the input, in its buffer
 	for _, seed := range []string{
 		testHeaderOnly, testHeaderOnly + "src=10.0.0.1 dst=2.2.2.2 msg=a b\\=c",
-		`CEF:0|V|P|1|C|a\|b|5|k=v\=w`, "CEF:01|", "CEF:1x|", "CEF:0|V|P|1|C|N|5",
+		`CEF:0|V|P|1|C|a\|b|5|k=v\=w`, "CEF:01|", "CEF:0", "CEF:0|V|P|1|C|N|5", "CEF:65537|V|P|1|C|N|5|",
 		testHeaderOnly + "junk", testHeaderOnly + "a=1 bad key=2\r\n", testHeaderOnly + "  ",
 	} {
 		f.Add([]byte(seed), 3)
+		f.Add([]byte(seed), 0)
 	}
 	f.Fuzz(func(t *testing.T, input []byte, limit int) {
 		limit %= 300
+		held := append(bytes.Clone(input), after...)
 		var e Event
-		err := e.Parse(input, limit)
-		if diff := eventDiff(&e, err, refParse(input, limit)); diff != "" {
-			t.Fatalf("Parse(%q, %d): %s", input, limit, diff)
+		err := e.Parse(held[:len(input)], limit)
+		if diff := eventDiff(&e, err, refParse(input, limit)); diff != "" || string(held) != string(input)+after {
+			t.Fatalf("Parse(%q, %d): %s, its buffer %q, want it unchanged", input, limit, diff, held)
 		}
 	})
 }
@@ -888,37 +870,24 @@ func BenchmarkEventParse(b *testing.B) {
 }
 
 func BenchmarkWordAt(b *testing.B) {
-	input := []byte(strings.Repeat("CEF:0|Palo Alto Networks|PAN-OS|11.0|", 2))
-	for p := 0; p < len(input); p += scanBytes {
-		want := refWord(string(input), p)
-		if got, shared := wordAt(input, p), sharedWordAt(input, p); got != want || shared != want {
-			b.Fatalf("wordAt, sharedWordAt(input, %d) = %#x, %#x, want %#x", p, got, shared, want)
-		}
-	}
-	b.Run("Own", func(b *testing.B) {
-		out := heapCell[uint64](b)
-		b.ReportAllocs()
-		b.SetBytes(int64(len(input)))
-		for b.Loop() {
-			var m uint64
-			for p := 0; p < len(input); p += scanBytes {
-				m += pipeLanes(wordAt(input, p))
-			}
-			*out = m
-		}
-	})
-	b.Run("SharedForm", func(b *testing.B) {
-		out := heapCell[uint64](b)
-		b.ReportAllocs()
-		b.SetBytes(int64(len(input)))
-		for b.Loop() {
-			var m uint64
-			for p := 0; p < len(input); p += scanBytes {
-				m += pipeLanes(sharedWordAt(input, p))
-			}
-			*out = m
-		}
-	})
+	benchForms(b, benchTexts("Palo Alto Networks", "|11.0", "|threat|7|"),
+		func(text []byte) uint64 { return wordAt(text, len(text)-3) },
+		func(text []byte) uint64 {
+			var word [scanBytes]byte
+			copy(word[:], text[len(text)-3:])
+			return binary.LittleEndian.Uint64(word[:])
+		})
+}
+
+func BenchmarkSkipSpaces(b *testing.B) {
+	benchForms(b, benchTexts("", " ", "0|Vendor|Product"),
+		func(text []byte) int { return skipSpaces(text, 0) },
+		func(text []byte) int { return len(text) - len(bytes.TrimLeft(text, " ")) })
+}
+
+func BenchmarkOddBackslashes(b *testing.B) {
+	benchForms(b, benchTexts("detected a file", `\`, ""), oddBackslashes,
+		func(text []byte) bool { return (len(text)-len(bytes.TrimRight(text, `\`)))&1 == 1 })
 }
 
 func ExampleEvent_Parse() {

@@ -1,6 +1,9 @@
 package cef
 
-import "math/bits"
+import (
+	"encoding/binary"
+	"math/bits"
+)
 
 // Text is the bytes of a header field, an extension value or a key in a string or a
 // byte slice, named types included.
@@ -10,14 +13,14 @@ type Text interface{ ~string | ~[]byte }
 // written as a space, since a header field holds one line: UnescapeHeader gives back
 // single-line text as it was. No allocation when dst has room.
 func AppendEscapedHeader[T Text](dst []byte, field T) []byte {
-	return appendEscaped(dst, field, classHeaderSpecial)
+	return appendEscaped(dst, []byte(field), classHeaderSpecial)
 }
 
 // AppendEscapedExtValue appends value to dst with '\' and '=' escaped and CR and LF
-// written as \r and \n, the inverse of UnescapeExtValue; Parse drops trailing spaces of
-// the last pair's value. No allocation when dst has room.
+// written as \r and \n: UnescapeExtValue gives back value as it was, but Parse drops
+// trailing spaces of the last pair's value. No allocation when dst has room.
 func AppendEscapedExtValue[T Text](dst []byte, value T) []byte {
-	return appendEscaped(dst, value, classValueSpecial)
+	return appendEscaped(dst, []byte(value), classValueSpecial)
 }
 
 // ValidKey reports whether key is one or more of A-Z, a-z, 0-9, '.', '_', '-', '[' and
@@ -34,14 +37,15 @@ func ValidKey[T Text](key T) bool {
 // appendEscaped appends s to dst with each byte of class, classHeaderSpecial with '|'
 // or else classValueSpecial with '=', written as its escape; it reads only the bytes
 // escapeLanes marks in each word, and each of the last bytes that fill no word.
-func appendEscaped[T Text](dst []byte, s T, class byte) []byte {
+func appendEscaped(dst, s []byte, class byte) []byte {
 	sep := byte('=')
 	if class == classHeaderSpecial {
 		sep = '|'
 	}
 	start, i := 0, 0
-	for ; i+scanBytes <= len(s); i += scanBytes {
-		for m := escapeLanes(textWord(s[i:]), sep); m != 0; m &= m - 1 {
+	for ; i <= len(s)-scanBytes; i += scanBytes {
+		w := binary.LittleEndian.Uint64(s[i : i+scanBytes])
+		for m := escapeLanes(w, sep); m != 0; m &= m - 1 {
 			dst, start = escapeAt(dst, s, start, i+bits.TrailingZeros64(m)/laneBits, class)
 		}
 	}
@@ -53,19 +57,11 @@ func appendEscaped[T Text](dst []byte, s T, class byte) []byte {
 
 // escapeAt appends s[start:j] and the escape of s[j] to dst when s[j] is of class, and
 // returns dst and from, the start of the bytes of s left to append.
-func escapeAt[T Text](dst []byte, s T, start, j int, class byte) (out []byte, from int) {
+func escapeAt(dst, s []byte, start, j int, class byte) (out []byte, from int) {
 	if c := s[j]; byteClasses[c]&class != 0 {
 		return appendEscape(append(dst, s[start:j]...), c, class), j + 1
 	}
 	return dst, start
-}
-
-// textWord returns the first scanBytes bytes of s, which holds that many, as a
-// little-endian word.
-func textWord[T Text](s T) uint64 {
-	b := s[:scanBytes]
-	return uint64(b[0]) | uint64(b[1])<<lane1 | uint64(b[2])<<lane2 | uint64(b[byte3])<<lane3 |
-		uint64(b[byte4])<<lane4 | uint64(b[byte5])<<lane5 | uint64(b[byte6])<<lane6 | uint64(b[byte7])<<lane7
 }
 
 // escapeLanes returns laneHigh's bit in each byte of w that is a backslash, sep or a

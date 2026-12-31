@@ -99,7 +99,7 @@ func (e *Event) parseHeader(input []byte, p int) (int, error) {
 		return e.parseFields(input, p, 0)
 	}
 	field, start := 0, p
-	for ; p < len(input); p += scanBytes {
+	for ; len(input)-p > 0; p += scanBytes { // p wraps past the largest int
 		for m := pipeLanes(wordAt(input, p)); m != 0; m &= m - 1 {
 			q := p + bits.TrailingZeros64(m)/laneBits
 			if input[q-1] == '\\' {
@@ -131,10 +131,10 @@ func (e *Event) parseFields(input []byte, p, field int) (int, error) {
 // wordAt returns the scanBytes bytes of input from p as a little-endian word, zero past
 // the end of input, which holds scanBytes bytes or more.
 func wordAt(input []byte, p int) uint64 {
-	if p+scanBytes <= len(input) {
+	tail := len(input) - scanBytes
+	if p <= tail {
 		return binary.LittleEndian.Uint64(input[p:])
 	}
-	tail := len(input) - scanBytes
 	return binary.LittleEndian.Uint64(input[tail:]) >> ((p - tail) * laneBits)
 }
 
@@ -156,7 +156,7 @@ func fieldEnd(input []byte, p int) int {
 			return q
 		}
 		p = q + 1
-		for p+1 < len(input) && input[p] == '\\' {
+		for len(input)-p > 1 && input[p] == '\\' {
 			p += 2
 		}
 		if p < len(input) && input[p] == '|' {

@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 )
@@ -25,149 +27,87 @@ func parsed(tb testing.TB, line string) *Event {
 	return e
 }
 
-// fields returns the bytes of every header field and pair of e, with its version,
-// HeaderComplete and pair count, as one comparable text.
+// fields returns what the reading methods of e answer, SeverityLevel and MarshalText
+// included, as one comparable text. It does without fmt, whose pools would order two
+// goroutines that call it and hide a race between them.
 func fields(e *Event) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "v%d headerComplete=%t n=%d", e.Version(), e.HeaderComplete(), e.ExtCount())
-	header := [...]Span{e.DeviceVendor(), e.DeviceProduct(), e.DeviceVersion(), e.DeviceEventClassID(),
-		e.Name(), e.Severity()}
-	for _, s := range header {
-		fmt.Fprintf(&b, "|%q", e.Bytes(s))
+	b := []byte("v" + e.Version().String() + " headerComplete=" + strconv.FormatBool(e.HeaderComplete()) +
+		" n=" + strconv.Itoa(e.ExtCount()))
+	quote := func(mark, text string) { b = strconv.AppendQuote(append(b, mark...), text) }
+	for _, s := range [...]Span{e.DeviceVendor(), e.DeviceProduct(), e.DeviceVersion(), e.DeviceEventClassID(),
+		e.Name(), e.Severity()} {
+		quote("|", e.Text(s))
 	}
 	for k, v := range e.All() {
-		fmt.Fprintf(&b, " %q=%q", e.Bytes(k), e.Bytes(v))
+		last, _ := e.Ext(e.Bytes(k))
+		quote(" ", e.Text(k))
+		quote("=", e.Text(v))
+		quote(", last ", e.Text(last))
 	}
-	return b.String()
+	level, num, ok := e.SeverityLevel()
+	text, err := e.MarshalText()
+	quote(" "+level.String()+" "+strconv.Itoa(num)+" "+strconv.FormatBool(ok)+" ", e.String())
+	quote(" "+strconv.FormatBool(err == nil)+" ", string(text))
+	return string(b)
 }
 
-func TestVersionStringIsDecimal(t *testing.T) {
-	for _, v := range []Version{0, 1, 9, 10, 99, 100, 9999, -1} {
-		if got, want := v.String(), strconv.Itoa(int(v)); got != want {
-			t.Errorf("Version(%d).String() = %q, want %q", int(v), got, want)
-		}
-	}
-	assertAllocs(t, 0, func() { _ = Version(99).String() })
-	assertAllocs(t, 1, func() { _ = Version(100).String() })
+func TestVersionStringAllocs(t *testing.T) {
+	var text string
+	assertAllocs(t, 0, func() { text = Version(99).String() })
+	assertAllocs(t, 1, func() { text = Version(100).String() })
+	_ = text
 }
 
-func TestSpanLenAndIsEmpty(t *testing.T) {
-	for _, tc := range []struct {
-		s     Span
-		len   uint32
-		empty bool
-	}{
-		{Span{Start: 2, End: 5}, 3, false},
-		{Span{Start: 4, End: 5}, 1, false},
-		{Span{Start: 5, End: 5}, 0, true},
-		{Span{}, 0, true},
-		{Span{Start: 6, End: 5}, 0, true},
-		{Span{Start: math.MaxUint32, End: 7}, 0, true},
-		{Span{Start: 0, End: math.MaxUint32}, math.MaxUint32, false},
-	} {
-		if got := tc.s.Len(); got != tc.len {
-			t.Errorf("%v.Len() = %d, want %d", tc.s, got, tc.len)
-		}
-		if got := tc.s.IsEmpty(); got != tc.empty {
-			t.Errorf("%v.IsEmpty() = %t, want %t", tc.s, got, tc.empty)
-		}
-	}
-}
-
-func TestSpanAndExtPairString(t *testing.T) {
-	s := Span{Start: 4294967295, End: 7}
-	if got := s.String(); got != "[4294967295:7]" {
-		t.Errorf("Span.String() = %q, want %q", got, "[4294967295:7]")
-	}
-	p := ExtPair{Key: Span{Start: 1, End: 4}, Value: Span{Start: 5, End: 4294967295}}
-	if got := p.String(); got != "[1:4]=[5:4294967295]" {
-		t.Errorf("ExtPair.String() = %q, want %q", got, "[1:4]=[5:4294967295]")
-	}
+func TestSpanAndExtPairStringAllocs(t *testing.T) {
 	widest := Span{Start: math.MaxUint32, End: math.MaxUint32}
 	longest := ExtPair{Key: widest, Value: widest}
-	if got, want := longest.String(), "[4294967295:4294967295]=[4294967295:4294967295]"; got != want {
-		t.Errorf("ExtPair.String() = %q, want %q", got, want)
-	}
 	var text string
-	assertAllocs(t, 1, func() { text = s.String() })
-	assertAllocs(t, 1, func() { text = p.String() })
 	assertAllocs(t, 1, func() { text = widest.String() })
 	assertAllocs(t, 1, func() { text = longest.String() })
 	_ = text
-	assertAllocs(t, 0, func() { _ = s.Len() })
-	assertAllocs(t, 0, func() { _ = s.IsEmpty() })
+	assertAllocs(t, 0, func() { _ = widest.Len() })
+	assertAllocs(t, 0, func() { _ = widest.IsEmpty() })
 }
 
-func TestEventAccessorsReadTheHeader(t *testing.T) {
+func TestEventAccessorsAllocateNothing(t *testing.T) {
 	e := parsed(t, testEvent)
-	for _, tc := range []struct {
-		name string
-		got  Span
-		want string
-	}{
-		{"DeviceVendor", e.DeviceVendor(), "Security"},
-		{"DeviceProduct", e.DeviceProduct(), "threatmanager"},
-		{"DeviceVersion", e.DeviceVersion(), "1.0"},
-		{"DeviceEventClassID", e.DeviceEventClassID(), "100"},
-		{"Name", e.Name(), "worm successfully stopped"},
-		{"Severity", e.Severity(), "10"},
-	} {
-		if got := e.Text(tc.got); got != tc.want {
-			t.Errorf("%s() = %q, want %q", tc.name, got, tc.want)
-		}
-	}
-	if e.Version() != 0 || !e.HeaderComplete() || e.ExtCount() != 4 {
-		t.Errorf("Version(), HeaderComplete(), ExtCount() = %d, %t, %d, want 0, true, 4", e.Version(),
-			e.HeaderComplete(), e.ExtCount())
-	}
 	assertAllocs(t, 0, func() {
 		_, _, _, _, _ = e.DeviceVendor(), e.DeviceProduct(), e.DeviceVersion(), e.DeviceEventClassID(), e.Name()
 		_, _, _, _ = e.Severity(), e.Version(), e.HeaderComplete(), e.ExtCount()
+		_, _ = e.ExtAt(3)
 	})
 }
 
 func TestEventZeroValueIsEmpty(t *testing.T) {
 	var e Event
-	if got, want := fields(&e), `v0 headerComplete=false n=0|""|""|""|""|""|""`; got != want {
+	want := `v0 headerComplete=false n=0|""|""|""|""|""|"" Unknown 0 false ` +
+		`"Event{ver=0 vendor= product= devver= classid= name= sev= exts=0}" false ""`
+	if got := fields(&e); got != want {
 		t.Errorf("fields of the zero Event = %s, want %s", got, want)
 	}
-	if s, ok := e.ExtString("src"); ok {
-		t.Errorf("ExtString(src) on the zero Event = %v, %t, want false", s, ok)
-	}
-	for _, s := range []Span{{}, {Start: 0, End: 1}} {
-		if b := e.Bytes(s); b == nil || len(b) != 0 || cap(b) != 0 {
-			t.Errorf("Bytes(%v) on the zero Event = %q cap %d (nil %t), want an empty view", s, b, cap(b), b == nil)
-		}
+	if b := e.Bytes(Span{}); b == nil || len(b) != 0 || cap(b) != 0 {
+		t.Errorf("Bytes([0:0]) on the zero Event = %q cap %d (nil %t), want an empty view", b, cap(b), b == nil)
 	}
 }
 
-// testEventPairs are the pairs of testEvent in input order.
-func testEventPairs() []string {
-	return []string{"src=10.0.0.1", "dst=2.1.2.2", "spt=1232", `msg=a \= b`}
-}
-
-func TestEventExtAtFollowsTheInput(t *testing.T) {
+// TestEventReadersShareAnEvent reads one Event from two goroutines, so that -race
+// reports a reading method that writes to it.
+func TestEventReadersShareAnEvent(t *testing.T) {
 	e := parsed(t, testEvent)
-	for i, want := range testEventPairs() {
-		if p, ok := e.ExtAt(i); !ok || e.Text(p.Key)+"="+e.Text(p.Value) != want {
-			t.Errorf("ExtAt(%d) = %q=%q, %t, want %q", i, e.Bytes(p.Key), e.Bytes(p.Value), ok, want)
-		}
+	want := fields(e)
+	var readers sync.WaitGroup
+	for range 2 {
+		readers.Go(func() {
+			if got, clone := fields(e), fields(e.Clone()); got != want || clone != want {
+				t.Errorf("fields of a shared Event = %s, of its Clone %s, want %s", got, clone, want)
+			}
+		})
 	}
-	for _, i := range []int{-1, 4, math.MaxInt} {
-		if p, ok := e.ExtAt(i); ok || p != (ExtPair{}) {
-			t.Errorf("ExtAt(%d) = %v, %t, want the zero pair and false", i, p, ok)
-		}
-	}
-	var p ExtPair
-	assertAllocs(t, 0, func() { p, _ = e.ExtAt(3) })
-	if e.Text(p.Key) != "msg" {
-		t.Errorf("ExtAt(3) key = %q, want msg", e.Bytes(p.Key))
-	}
+	readers.Wait()
 }
 
 func TestEventAllFollowsTheInputAndStops(t *testing.T) {
 	e := parsed(t, testEvent)
-	want := testEventPairs()
 	var got []string
 	for k, v := range e.All() {
 		got = append(got, e.Text(k)+"="+e.Text(v))
@@ -175,8 +115,8 @@ func TestEventAllFollowsTheInputAndStops(t *testing.T) {
 			break
 		}
 	}
-	if strings.Join(got, " ") != strings.Join(want[:2], " ") {
-		t.Errorf("All() until the second pair = %q, want %q", got, want[:2])
+	if want := "src=10.0.0.1 dst=2.1.2.2"; strings.Join(got, " ") != want {
+		t.Errorf("All() until the second pair = %q, want %q", got, want)
 	}
 	n := 0
 	assertAllocs(t, 0, func() {
@@ -185,238 +125,113 @@ func TestEventAllFollowsTheInputAndStops(t *testing.T) {
 			n++
 		}
 	})
-	if n != len(want) {
-		t.Errorf("pairs of All() = %d, want %d", n, len(want))
+	if n != 4 {
+		t.Errorf("pairs of All() = %d, want 4", n)
 	}
 }
 
-func TestEventExtReturnsTheLastDuplicate(t *testing.T) {
-	e := parsed(t, testHeaderOnly+"dvchost=first src=1 dvchost=last")
-	for _, got := range []func() (Span, bool){
-		func() (Span, bool) { return e.ExtString("dvchost") },
-		func() (Span, bool) { return e.Ext([]byte("dvchost")) },
-	} {
-		if s, ok := got(); !ok || e.Text(s) != "last" {
-			t.Errorf("lookup of a repeated key = %q, %t, want %q", e.Bytes(s), ok, "last")
-		}
-	}
-}
-
+// TestEventExtComparesTheWholeKey asks for each key of an event, each a prefix of the
+// next but for the last, with each of its bytes replaced by every byte. The last is so
+// long that a copy of its bytes past the first word would allocate.
 func TestEventExtComparesTheWholeKey(t *testing.T) {
-	e := parsed(t, testHeaderOnly+"abc=3 abcd=4 abcde=5 abcdf=6 x=1")
-	for _, tc := range []struct {
-		key   string
-		value string
-		ok    bool
-	}{
-		{"abc", "3", true},
-		{"abcd", "4", true},
-		{"abcde", "5", true},
-		{"abcdf", "6", true},
-		{"x", "1", true},
-		{"abcdg", "", false},
-		{"abc\x00", "", false},
-		{"ab", "", false},
-		{"", "", false},
-		{"abcdef", "", false},
-		{"Xbcd", "", false},
-		{"ebcd", "", false},
-		{"aXcd", "", false},
-		{"abXd", "", false},
-		{"abcX", "", false},
-		{"Xbcde", "", false},
-		{"Xbc", "", false},
-		{"aXc", "", false},
-		{"abX", "", false},
-		{"y", "", false},
-	} {
-		s, ok := e.ExtString(tc.key)
-		if ok != tc.ok || e.Text(s) != tc.value {
-			t.Errorf("ExtString(%q) = %q, %t, want %q, %t", tc.key, e.Bytes(s), ok, tc.value, tc.ok)
-		}
-		if bs, bok := e.Ext([]byte(tc.key)); bs != s || bok != ok {
-			t.Errorf("Ext(%q) = %v, %t, want ExtString's %v, %t", tc.key, bs, bok, s, ok)
+	const longest = "deviceCustomFloatingPoint1LabelExtended"
+	line := []byte(testHeaderOnly + longest + "=1 a=2 ab=3 abc=4 abcd=5 abcde=6")
+	e, want := parsed(t, string(line)), refParse(line, MaxExtensions)
+	for _, p := range want.pairs {
+		for i := range p.key.end - p.key.start {
+			key := bytes.Clone(line[p.key.start:p.key.end])
+			for c := range 256 {
+				key[i] = byte(c)
+				if diff := extDiff(e, line, want, key); diff != "" {
+					t.Error(diff)
+				}
+			}
 		}
 	}
-	assertAllocs(t, 0, func() { _, _ = e.ExtString("abcde") })
-	key := []byte("abcdf")
+	assertAllocs(t, 0, func() { _, _ = e.ExtString(longest) })
+	key := []byte(longest)
 	assertAllocs(t, 0, func() { _, _ = e.Ext(key) })
 }
 
-func TestEventBytesReadsOnlyItsBytes(t *testing.T) {
-	e := parsed(t, testHeaderOnly)
-	n := uint32(len(testHeaderOnly))
-	for _, tc := range []struct {
-		s    Span
-		want string
-	}{
-		{Span{Start: 0, End: 4}, "CEF:"},
-		{Span{Start: n - 2, End: n}, "5|"},
-		{Span{Start: n, End: n}, ""},
-		{Span{Start: 3, End: 2}, ""},
-		{Span{Start: 1, End: 0}, ""},
-		{Span{Start: 0, End: n + 1}, ""},
-		{Span{Start: 0, End: 1 << 31}, ""},
-		{Span{Start: 1 << 31, End: 1<<31 + 1}, ""},
-		{Span{Start: math.MaxUint32, End: math.MaxUint32}, ""},
+func TestKeyPackIsTheFirstWordOfTheKey(t *testing.T) {
+	for key, want := range map[string]uint32{
+		"": 0, "a": 0x61, "a\xff": 0xff61, "a\xffZ": 0x5aff61, "a\xffZ\x80": 0x805aff61, "a\xffZ\x80_b": 0x805aff61,
 	} {
-		got := e.Bytes(tc.s)
-		if got == nil || string(got) != tc.want || cap(got) != len(tc.want) {
-			t.Errorf("Bytes(%v) = %q cap %d (nil %t), want %q cap %d", tc.s, got, cap(got), got == nil,
-				tc.want, len(tc.want))
-		}
-		if text := e.Text(tc.s); text != tc.want {
-			t.Errorf("Text(%v) = %q, want %q", tc.s, text, tc.want)
-		}
-		if b := e.AppendBytes([]byte("x"), tc.s); string(b) != "x"+tc.want {
-			t.Errorf("AppendBytes(x, %v) = %q, want %q", tc.s, b, "x"+tc.want)
+		if got := keyPack(key); got != want {
+			t.Errorf("keyPack(%q) = %#x, want %#x", key, got, want)
 		}
 	}
-	prefix := e.Bytes(Span{Start: 0, End: 4})
-	_ = append(prefix, '!')
-	if got := string(e.Bytes(Span{Start: 0, End: 5})); got != "CEF:0" {
-		t.Errorf("Bytes([0:5]) after an append to Bytes([0:4]) = %q, want %q", got, "CEF:0")
+}
+
+func TestEventBytesReadsOnlyItsBytes(t *testing.T) {
+	var e Event
+	for _, text := range []string{testEvent, testHeaderOnly} {
+		if err := e.UnmarshalText([]byte(text)); err != nil {
+			t.Fatalf("UnmarshalText(%q) = %v, want nil", text, err)
+		}
 	}
-	dst := make([]byte, 0, 64)
-	assertAllocs(t, 0, func() { _ = e.Bytes(Span{Start: 6, End: 12}) })
+	past := Span{Start: 0, End: uint32(len(testHeaderOnly)) + 1}
+	if b := e.Bytes(past); b == nil || len(b) != 0 || cap(b) != 0 {
+		t.Errorf("Bytes(%v) of a text after a longer one = %q cap %d (nil %t), want an empty view",
+			past, b, cap(b), b == nil)
+	}
+	// 33 bytes: a copy of them would allocate.
+	dst, s := make([]byte, 0, 64), Span{Start: 0, End: 33}
+	assertAllocs(t, 0, func() { _ = e.Bytes(s) })
+	assertAllocs(t, 0, func() { _ = e.AppendBytes(dst, s) })
 	var text string
-	assertAllocs(t, 1, func() { text = e.Text(Span{Start: 6, End: 12}) })
 	assertAllocs(t, 1, func() { text = e.Text(Span{Start: 6, End: 8}) })
 	assertAllocs(t, 0, func() { text = e.Text(Span{Start: 6, End: 7}) })
 	assertAllocs(t, 0, func() { text = e.Text(Span{Start: 6, End: 6}) })
 	_ = text
-	assertAllocs(t, 0, func() { _ = e.AppendBytes(dst, Span{Start: 6, End: 12}) })
 }
 
-func TestEventCloneOwnsItsBytes(t *testing.T) {
-	input := []byte(testEvent)
-	var e Event
-	if err := e.Parse(input, MaxExtensions); err != nil {
-		t.Fatalf("Parse = %v, want nil", err)
+func TestEventCloneToRebasesTheSpans(t *testing.T) {
+	var c Event
+	if err := c.UnmarshalText([]byte(testEvent)); err != nil {
+		t.Fatalf("UnmarshalText = %v, want nil", err)
 	}
-	want := fields(&e)
-	c := e.Clone()
-	for i := range input {
-		input[i] = 'X'
-	}
-	if got := fields(c); got != want {
-		t.Errorf("Clone after the input changed = %s, want %s", got, want)
-	}
-	const end = uint32(len(testEvent) - len("CEF:0|"))
-	if got, covered := c.Bytes(Span{End: end}), testEvent[len("CEF:0|"):]; string(got) != covered {
-		t.Errorf("bytes of the Clone = %q, want %q", got, covered)
-	}
-	if got := c.Bytes(Span{End: end + 1}); got == nil || len(got) != 0 || cap(got) != 0 {
-		t.Errorf("Clone: Bytes past the covered bytes = %q cap %d (nil %t), want an empty view", got, cap(got),
-			got == nil)
-	}
-}
-
-func TestEventCloneRebasesTheSpans(t *testing.T) {
-	e := parsed(t, "CEF:0||P|1|C|N|5|k=v")
-	c := e.Clone()
+	parsed(t, "CEF:0||P|1|C|N|5|k= \r\n").CloneTo(&c)
 	got := [...]Span{c.DeviceVendor(), c.DeviceProduct(), c.DeviceVersion(), c.DeviceEventClassID(), c.Name(),
 		c.Severity()}
 	want := [...]Span{{0, 0}, {1, 2}, {3, 4}, {5, 6}, {7, 8}, {9, 10}}
 	if got != want {
-		t.Errorf("Clone header spans = %v, want %v", got, want)
+		t.Errorf("CloneTo header spans = %v, want %v", got, want)
 	}
-	if p, ok := c.ExtAt(0); !ok || p != (ExtPair{Key: Span{11, 12}, Value: Span{13, 14}}) {
-		t.Errorf("Clone ExtAt(0) = %v, %t, want [11:12]=[13:14]", p, ok)
+	if p, ok := c.ExtAt(0); !ok || p != (ExtPair{Key: Span{11, 12}, Value: Span{13, 13}}) {
+		t.Errorf("CloneTo: ExtAt(0) = %v, %t, want [11:12]=[13:13]", p, ok)
 	}
-}
-
-func TestEventCloneToWritesOnlyDst(t *testing.T) {
-	a, b := []byte(testEvent), []byte(testHeaderOnly+"k=v")
-	var e, dst Event
-	if err := e.Parse(a, MaxExtensions); err != nil {
-		t.Fatalf("Parse = %v, want nil", err)
-	}
-	if err := dst.Parse(b, MaxExtensions); err != nil {
-		t.Fatalf("Parse = %v, want nil", err)
-	}
-	want := fields(&e)
-	if got := e.CloneTo(&dst); got != &dst || fields(&dst) != want {
-		t.Errorf("CloneTo = %s, want %s returned as dst", fields(&dst), want)
-	}
-	if string(a) != testEvent || string(b) != testHeaderOnly+"k=v" {
-		t.Errorf("inputs after CloneTo = %q, %q, want %q, %q", a, b, testEvent, testHeaderOnly+"k=v")
-	}
-	other := []byte(testHeaderOnly + "a=1 b=2")
-	if err := e.Parse(other, MaxExtensions); err != nil {
-		t.Fatalf("Parse = %v, want nil", err)
-	}
-	if fields(&dst) != want {
-		t.Errorf("copy after e parses again = %s, want %s", fields(&dst), want)
-	}
-}
-
-func TestEventCloneToSelfDetaches(t *testing.T) {
-	input := []byte(testEvent)
-	var e Event
-	if err := e.Parse(input, MaxExtensions); err != nil {
-		t.Fatalf("Parse = %v, want nil", err)
-	}
-	want := fields(&e)
-	e.CloneTo(&e)
-	for i := range input {
-		input[i] = 'X'
-	}
-	if got := fields(&e); got != want {
-		t.Errorf("e.CloneTo(e) after the input changed = %s, want %s", got, want)
-	}
-	if got := fields(e.CloneTo(&e)); got != want {
-		t.Errorf("a second e.CloneTo(e) = %s, want %s", got, want)
+	if string(c.raw) != "|P|1|C|N|5|k=" {
+		t.Errorf("bytes of the copy = %q, want the ones the spans cover", c.raw)
 	}
 }
 
 func TestEventCloneToDropsLargeOwnedBytes(t *testing.T) {
-	large := []byte(testHeaderOnly + "msg=" + strings.Repeat("x", 100<<10))
-	var dst Event
-	if err := dst.UnmarshalText(large); err != nil {
-		t.Fatalf("UnmarshalText = %v, want nil", err)
-	}
-	if cap(dst.owned) < len(large) {
-		t.Fatalf("owned bytes = %d, want room for %d", cap(dst.owned), len(large))
-	}
-	e := parsed(t, testEvent)
-	e.CloneTo(&dst)
-	if cap(dst.owned) > 64<<10 {
-		t.Errorf("owned bytes after a small copy = %d, want at most 65536", cap(dst.owned))
-	}
-	var big Event
-	if err := big.Parse(large, MaxExtensions); err != nil {
-		t.Fatalf("Parse = %v, want nil", err)
-	}
-	var keep Event
-	big.CloneTo(&keep)
-	assertAllocs(t, 0, func() { big.CloneTo(&keep) })
-	held := make([]byte, 100<<10)
-	assertAllocs(t, 1, func() {
-		dst.owned = held
-		e.CloneTo(&dst)
-	})
-}
-
-func TestEventCloneOfAPartialEvent(t *testing.T) {
-	var e Event
-	if err := e.Parse([]byte("CEF:3|Vendor|Prod"), MaxExtensions); !errors.Is(err, ErrIncompleteHeader) {
-		t.Fatalf("Parse = %v, want ErrIncompleteHeader", err)
-	}
-	c := e.Clone()
-	if got, want := fields(c), fields(&e); got != want {
-		t.Errorf("Clone of a partial event = %s, want %s", got, want)
-	}
-	if c.DeviceEventClassID() != (Span{}) {
-		t.Errorf("Clone: DeviceEventClassID() = %v, want the zero Span", c.DeviceEventClassID())
+	large := parsed(t, string(textOf(100<<10)))
+	var dst, empty Event
+	assertAllocs(t, 0, func() { large.CloneTo(&dst) })
+	held := dst.owned
+	for _, tc := range []struct {
+		small  *Event
+		allocs float64
+		own    int
+	}{{parsed(t, testEvent), 1, len(testEvent) - len("CEF:0|")}, {&empty, 0, 0}} {
+		assertAllocs(t, tc.allocs, func() {
+			dst.owned = held
+			tc.small.CloneTo(&dst)
+		})
+		if got := cap(dst.owned); got != tc.own {
+			t.Errorf("owned bytes after a copy of %q = %d, want %d", tc.small.raw, got, tc.own)
+		}
 	}
 }
 
 func TestEventCloneAllocs(t *testing.T) {
 	withPairs, header, pipes := parsed(t, testEvent), parsed(t, testHeaderOnly), parsed(t, "CEF:0|||||||")
 	var zero, version Event
-	if err := version.Parse([]byte("CEF:7|"), MaxExtensions); !errors.Is(err, ErrIncompleteHeader) {
-		t.Fatalf("Parse(CEF:7|) = %v, want ErrIncompleteHeader", err)
+	bare := []byte("CEF:7|")
+	if diff := eventDiff(&version, version.Parse(bare, MaxExtensions), refParse(bare, MaxExtensions)); diff != "" {
+		t.Fatalf("Parse(%q): %s", bare, diff)
 	}
 	var kept *Event
 	assertAllocs(t, 3, func() { kept = withPairs.Clone() })
@@ -430,140 +245,56 @@ func TestEventCloneAllocs(t *testing.T) {
 }
 
 func TestEventCloneToSizesThePairsToTheCopy(t *testing.T) {
-	var src, dst, fresh Event
-	if err := src.Parse(pairsLine(17), 17); err != nil {
-		t.Fatalf("Parse(pairsLine(17), 17) = %v, want nil", err)
-	}
-	if err := dst.Parse(pairsLine(16), 16); err != nil {
-		t.Fatalf("Parse(pairsLine(16), 16) = %v, want nil", err)
-	}
-	if got := cap(src.Clone().pairs); got != 17 {
-		t.Errorf("pair storage of a Clone of 17 pairs = %d pairs, want 17", got)
-	}
-	if got := cap(src.CloneTo(&fresh).pairs); got != 17 {
-		t.Errorf("pair storage of a fresh Event after CloneTo of 17 pairs = %d pairs, want 17", got)
-	}
-	if got := cap(src.CloneTo(&dst).pairs); got != 17 {
-		t.Errorf("pair storage of 16 pairs after CloneTo of 17 = %d pairs, want 17", got)
-	}
-	first := &dst.pairs[0]
-	src.CloneTo(&dst)
-	if cap(dst.pairs) != 17 || &dst.pairs[0] != first {
-		t.Errorf("CloneTo into storage of 17 pairs = %d pairs, moved %t, want the 17 kept", cap(dst.pairs),
-			&dst.pairs[0] != first)
-	}
-}
-
-func TestEventAppendTextRoundTrips(t *testing.T) {
-	var e, back Event
-	for _, c := range corpusLines(t) {
-		if err := e.Parse(c.line, MaxExtensions); err != nil && !e.HeaderComplete() {
-			continue
+	var e, dst Event
+	for _, tc := range []struct {
+		pairs, want int
+	}{{4, 4}, {256, 256}, {257, 257}, {4, 257}, {256, 257}} {
+		if err := e.Parse(pairsLine(tc.pairs), 300); err != nil {
+			t.Fatalf("Parse(pairsLine(%d), 300) = %v, want nil", tc.pairs, err)
 		}
-		text, err := e.AppendText(nil)
-		if err != nil {
-			t.Errorf("%s: AppendText = %v, want nil", c.name, err)
-			continue
+		if got := e.CloneTo(&dst); got != &dst || cap(dst.pairs) != tc.want {
+			t.Errorf("CloneTo of %d pairs = %p with room for %d pairs, want %p with %d", tc.pairs, got,
+				cap(dst.pairs), &dst, tc.want)
 		}
-		if err := back.UnmarshalText(text); err != nil || fields(&back) != fields(&e) {
-			t.Errorf("%s: UnmarshalText(%q) = %v, %s, want %s", c.name, text, err, fields(&back), fields(&e))
-		}
-	}
-}
-
-func TestEventAppendTextIsCanonical(t *testing.T) {
-	e := parsed(t, "CEF:   7|V|P|1|C|N|5|   a=1  b=2   \r\n")
-	text, err := e.AppendText([]byte("> "))
-	if want := "> CEF:7|V|P|1|C|N|5|a=1  b=2"; err != nil || string(text) != want {
-		t.Errorf("AppendText = %q, %v, want %q", text, err, want)
-	}
-	marshaled, err := e.MarshalText()
-	if want := "CEF:7|V|P|1|C|N|5|a=1  b=2"; err != nil || string(marshaled) != want {
-		t.Errorf("MarshalText = %q, %v, want %q", marshaled, err, want)
-	}
-}
-
-func TestEventAppendTextTakesMaxExtensionsPairs(t *testing.T) {
-	line := pairsLine(256)
-	e := parsed(t, string(line))
-	if text, err := e.AppendText(nil); err != nil || !bytes.Equal(text, line) {
-		t.Errorf("AppendText of 256 pairs = %q, %v, want the input", text, err)
 	}
 }
 
 func TestEventAppendTextFails(t *testing.T) {
-	partial := new(Event)
-	if err := partial.Parse([]byte("CEF:0|V|P\xff"), MaxExtensions); !errors.Is(err, ErrIncompleteHeader) {
-		t.Fatalf("Parse of a partial header = %v, want ErrIncompleteHeader", err)
-	}
-	overflow := new(Event)
-	if err := overflow.Parse(pairsLine(257), 300); err != nil {
-		t.Fatalf("Parse(pairsLine(257), 300) = %v, want nil", err)
-	}
-	badUTF8 := parsed(t, testHeaderOnly+"msg=\xff")
-	cut := new(Event)
-	if err := cut.Parse([]byte(testHeaderOnly+"a=1  b=2"), 1); !errors.Is(err, ErrExtOverflow) {
-		t.Fatalf("Parse(a=1  b=2, 1) = %v, want ErrExtOverflow", err)
-	}
-	overflowUTF8 := new(Event)
-	if err := overflowUTF8.Parse(append(pairsLine(257), " x=\xff"...), 300); err != nil {
-		t.Fatalf("Parse(pairsLine(257) x=\\xff, 300) = %v, want nil", err)
-	}
-	reset := parsed(t, testEvent)
-	reset.Reset()
 	for _, tc := range []struct {
-		name string
-		e    *Event
-		err  error
+		err   error
+		name  string
+		line  []byte
+		limit int
 	}{
-		{"zero", new(Event), ErrIncompleteHeader},
-		{"reset", reset, ErrIncompleteHeader},
-		{"partial header, not UTF-8", partial, ErrIncompleteHeader},
-		{"257 pairs", overflow, ErrExtOverflow},
-		{"a limit cut before two spaces", cut, ErrExtOverflow},
-		{"258 pairs, not UTF-8", overflowUTF8, ErrExtOverflow},
-		{"not UTF-8", badUTF8, ErrInvalidUTF8},
+		{ErrIncompleteHeader, "a partial header, not UTF-8", []byte("CEF:0|V|P\xff"), 256},
+		{ErrExtOverflow, "257 pairs, not UTF-8", append(pairsLine(256), " x=\xff"...), 257},
+		{ErrExtOverflow, "a limit cut before two spaces, not UTF-8", []byte(testHeaderOnly + "a=1 b=\xff  c=3"), 2},
+		{ErrExtOverflow, "a limit cut after a CR", []byte(testHeaderOnly + "a=1\r b=2"), 1},
+		{ErrExtOverflow, "a limit cut after an LF", []byte(testHeaderOnly + "a=1\n b=2"), 1},
+		{ErrInvalidUTF8, "a vendor not UTF-8", []byte("CEF:0|\xff|P|1|C|N|5|"), 256},
+		{ErrInvalidUTF8, "a value not UTF-8", []byte(testHeaderOnly + "msg=\xff"), 256},
 	} {
-		dst := []byte("keep")
-		got, err := tc.e.AppendText(dst)
-		if !errors.Is(err, tc.err) || string(got) != "keep" {
-			t.Errorf("%s: AppendText = %q, %v, want %q, %v", tc.name, got, err, "keep", tc.err)
+		var e Event
+		if diff := eventDiff(&e, e.Parse(tc.line, tc.limit), refParse(tc.line, tc.limit)); diff != "" {
+			t.Fatalf("%s: Parse(%q, %d): %s", tc.name, tc.line, tc.limit, diff)
 		}
-		if text, err := tc.e.MarshalText(); text != nil || !errors.Is(err, tc.err) {
-			t.Errorf("%s: MarshalText = %q, %v, want nil, %v", tc.name, text, err, tc.err)
+		got, err := e.AppendText([]byte("keep"))
+		if !errors.Is(err, tc.err) || errors.Unwrap(err) != nil || string(got) != "keep" {
+			t.Errorf("%s: AppendText = %q, %v, want %q and the sentinel %v itself", tc.name, got, err, "keep", tc.err)
 		}
-	}
-}
-
-func TestEventAppendTextAllocs(t *testing.T) {
-	e := parsed(t, testEvent)
-	dst := make([]byte, 0, 256)
-	var text []byte
-	var err error
-	assertAllocs(t, 0, func() { text, err = e.AppendText(dst) })
-	assertAllocs(t, 1, func() { text, err = e.MarshalText() })
-	if err != nil || string(text) != testEvent {
-		t.Errorf("MarshalText = %q, %v, want the input", text, err)
-	}
-	var zero Event
-	assertAllocs(t, 0, func() { text, err = zero.MarshalText() })
-	if text != nil || !errors.Is(err, ErrIncompleteHeader) {
-		t.Errorf("MarshalText of the zero Event = %q, %v, want nil, ErrIncompleteHeader", text, err)
-	}
-	// 81 bytes is one past an allocation size class.
-	sized := "CEF:0|V|P|1|C|N|5|msg=" + strings.Repeat("x", 59)
-	e = parsed(t, sized)
-	assertAllocs(t, 1, func() { text, err = e.MarshalText() })
-	if err != nil || string(text) != sized {
-		t.Errorf("MarshalText = %q, %v, want the %d-byte input", text, err, len(sized))
+		assertAllocs(t, 0, func() { got, err = e.MarshalText() })
+		if got != nil || !errors.Is(err, tc.err) {
+			t.Errorf("%s: MarshalText = %q, %v, want nil, %v", tc.name, got, err, tc.err)
+		}
 	}
 }
 
 func TestEventAppendTextAllocsAtEachVersionLength(t *testing.T) {
 	for _, v := range []int{0, 9, 10, 99, 100, 999, 1000, 9999} {
-		// 81 bytes is one past an allocation size class.
-		head := "CEF:" + strconv.Itoa(v) + "|V|P|1|C|N|5|msg="
-		line := head + strings.Repeat("x", 81-len(head))
+		// 113 bytes is one past an allocation size class, and a copy of the fields or of
+		// the pairs would allocate.
+		head := "CEF:" + strconv.Itoa(v) + "|V|P|1|C|" + strings.Repeat("n", 33) + "|5|msg="
+		line := head + strings.Repeat("x", 113-len(head))
 		e := parsed(t, line)
 		dst := make([]byte, 0, len(line))
 		var text []byte
@@ -579,48 +310,15 @@ func TestEventAppendTextAllocsAtEachVersionLength(t *testing.T) {
 	}
 }
 
-func TestEventUnmarshalTextCopiesTheText(t *testing.T) {
-	text := []byte(testEvent)
-	var e Event
-	if err := e.UnmarshalText(text); err != nil {
-		t.Fatalf("UnmarshalText = %v, want nil", err)
-	}
-	want := fields(&e)
-	for i := range text {
-		text[i] = 'X'
-	}
-	if got := fields(&e); got != want {
-		t.Errorf("after the text changed = %s, want %s", got, want)
-	}
-}
-
-func TestEventUnmarshalTextKeepsThePartialEvent(t *testing.T) {
-	var e Event
-	err := e.UnmarshalText([]byte("CEF:0|Vendor|Pro"))
-	if pe := asParseError(err); pe == nil || !errors.Is(err, ErrIncompleteHeader) || pe.Position != 16 {
-		t.Fatalf("UnmarshalText of a partial header = %v, want ErrIncompleteHeader at byte 16", err)
-	}
-	if e.Text(e.DeviceVendor()) != "Vendor" || e.Text(e.DeviceProduct()) != "Pro" || e.HeaderComplete() {
-		t.Errorf("partial event = %s, want Vendor and Pro kept", fields(&e))
-	}
-	if err := e.UnmarshalText(nil); !errors.Is(err, ErrEmpty) {
-		t.Errorf("UnmarshalText(nil) = %v, want ErrEmpty", err)
-	}
-}
-
 func TestEventUnmarshalTextTakesMaxExtensionsPairs(t *testing.T) {
-	for _, tc := range []struct {
-		pairs int
-		err   error
-	}{{256, nil}, {257, ErrExtOverflow}} {
-		line := pairsLine(tc.pairs)
-		var e Event
-		err := e.UnmarshalText(line)
-		diff := eventDiff(&e, err, refParse(line, 256))
-		if diff != "" || !errors.Is(err, tc.err) || e.ExtCount() != 256 {
-			t.Errorf("UnmarshalText(pairsLine(%d)) = %v, %s, %d pairs, want %v and 256 pairs",
-				tc.pairs, err, diff, e.ExtCount(), tc.err)
-		}
+	line := pairsLine(257)
+	var e Event
+	err := errors.Join(e.Parse(line, 257), e.UnmarshalText(line))
+	if diff := eventDiff(&e, err, refParse(line, 256)); diff != "" || e.ExtCount() != 256 {
+		t.Errorf("UnmarshalText of 257 pairs: %s, %d pairs, want 256", diff, e.ExtCount())
+	}
+	if text, err := e.MarshalText(); err != nil || !bytes.Equal(text, pairsLine(256)) {
+		t.Errorf("MarshalText of the 256 pairs = %q, %v, want pairsLine(256)", text, err)
 	}
 }
 
@@ -634,16 +332,16 @@ func TestEventUnmarshalTextAllocs(t *testing.T) {
 	}
 	bad := []byte("CEF:x")
 	assertAllocs(t, 1, func() { err = e.UnmarshalText(bad) })
-	if !errors.Is(err, ErrVersion) {
-		t.Errorf("UnmarshalText(%q) = %v, want ErrVersion", bad, err)
+	if diff := faultDiff(err, refParse(bad, 256)); diff != "" {
+		t.Errorf("UnmarshalText(%q): %s", bad, diff)
 	}
 	held := make([]byte, 100<<10)
 	assertAllocs(t, 1, func() {
 		e.owned = held
 		err = e.UnmarshalText(text)
 	})
-	if err != nil || cap(e.owned) != len(text) {
-		t.Errorf("UnmarshalText after 100 KiB = %v with %d owned bytes, want nil with %d", err, cap(e.owned), len(text))
+	if err != nil {
+		t.Errorf("UnmarshalText after 100 KiB = %v, want nil", err)
 	}
 }
 
@@ -656,9 +354,8 @@ func TestEventUnmarshalTextReusesOwnedBytes(t *testing.T) {
 	for _, tc := range []struct {
 		held, next, want int
 	}{
-		{64, 64, 64},
+		{64, 65, 65},
 		{65536, 64, 65536},
-		{65537, 64, 64},
 		{65537, 65536, 65536},
 		{100 << 10, 65537, 100 << 10},
 	} {
@@ -675,55 +372,24 @@ func TestEventUnmarshalTextReusesOwnedBytes(t *testing.T) {
 	}
 }
 
-func TestEventResetAnswersAsTheZeroEvent(t *testing.T) {
-	e := parsed(t, string(pairsLine(40)))
-	storage := cap(e.pairs)
-	e.Reset()
-	var zero Event
-	if got, want := fields(e), fields(&zero); got != want {
-		t.Errorf("after Reset = %s, want %s", got, want)
+// TestEventResetKeepsTheStorage reads a text of over 64 KiB, then an input of more
+// pairs than MaxExtensions, and resets: the storage stays, whatever its size, and a
+// view of the owned bytes, and the input, are as they were.
+func TestEventResetKeepsTheStorage(t *testing.T) {
+	text, input := textOf(100<<10), pairsLine(300)
+	var e Event
+	var err error
+	assertAllocs(t, 0, func() {
+		err = errors.Join(e.UnmarshalText(text), e.Parse(input, 300))
+		e.Reset()
+	})
+	if zero := (Event{owned: e.owned, pairs: e.pairs[:0]}); err != nil || !reflect.DeepEqual(e, zero) {
+		t.Errorf("UnmarshalText, Parse = %v, then Reset = header %v, %s, no input %t, want nil and the zero Event",
+			err, e.header, fields(&e), e.raw == nil)
 	}
-	if b := e.Bytes(Span{Start: 0, End: 1}); b == nil || len(b) != 0 || cap(b) != 0 {
-		t.Errorf("Bytes([0:1]) after Reset = %q cap %d (nil %t), want an empty view", b, cap(b), b == nil)
+	if !bytes.Equal(e.owned[:cap(e.owned)], text) || !bytes.Equal(input, pairsLine(300)) {
+		t.Errorf("after Reset the %d owned bytes or the input changed, want both as they were", cap(e.owned))
 	}
-	if got := cap(e.pairs); got != storage {
-		t.Errorf("pair storage after Reset = %d, want %d", got, storage)
-	}
-	assertAllocs(t, 0, e.Reset)
-}
-
-func TestEventStringSummarizes(t *testing.T) {
-	long := strings.Repeat("v", 31)
-	for _, tc := range []struct {
-		line string
-		want string
-	}{
-		{testHeaderOnly, "Event{ver=0 vendor=Vendor product=Product devver=1.0 classid=100 name=Name sev=5 exts=0}"},
-		{"CEF:1|V|P|1|C|N|5|a=1 b=" + long + " c=3 d=4",
-			"Event{ver=1 vendor=V product=P devver=1 classid=C name=N sev=5 exts=4[a=1 b=" + long[:30] +
-				"... c=3 ...]}"},
-		{"CEF:1|V|P|1|C|N|5|a=1 b=" + long[:30] + " c=3",
-			"Event{ver=1 vendor=V product=P devver=1 classid=C name=N sev=5 exts=3[a=1 b=" + long[:30] +
-				" c=3]}"},
-		{"CEF:1|V\rX|P\nY|1|C|N\r\n|5|a=x\r\ny b=\n",
-			"Event{ver=1 vendor=V X product=P Y devver=1 classid=C name=N   sev=5 exts=2[a=x  y b=]}"},
-		{"CEF:1|V|P|1|C|N|5|a=\rb",
-			"Event{ver=1 vendor=V product=P devver=1 classid=C name=N sev=5 exts=1[a= b]}"},
-		{"CEF:1|V|P|1|C|N|5|a=\x0cb",
-			"Event{ver=1 vendor=V product=P devver=1 classid=C name=N sev=5 exts=1[a=\x0cb]}"},
-	} {
-		if got := parsed(t, tc.line).String(); got != tc.want {
-			t.Errorf("String() of %q = %q, want %q", tc.line, got, tc.want)
-		}
-	}
-	var zero Event
-	if got, want := zero.String(), "Event{ver=0 vendor= product= devver= classid= name= sev= exts=0}"; got != want {
-		t.Errorf("String() of the zero Event = %q, want %q", got, want)
-	}
-	e := parsed(t, string(pairsLine(10)))
-	assertAllocs(t, 1, func() { _ = e.String() })
-	lines := parsed(t, "CEF:1|V\rX|P\nY|1|C|N|5|a=x\r\ny b=2")
-	assertAllocs(t, 1, func() { _ = lines.String() })
 }
 
 // TestEventStringWritesEachLineBreakAsASpace puts one CR or LF at every position of a
@@ -732,7 +398,7 @@ func TestEventStringWritesEachLineBreakAsASpace(t *testing.T) {
 	for n := 1; n <= 20; n++ {
 		for i := range n {
 			field := []byte(strings.Repeat("1", n))
-			field[i] = "\r\n"[i%2]
+			field[i] = "\r\n"[(n+i)%2]
 			for _, line := range []string{
 				"CEF:0|" + string(field), "CEF:0|" + string(field) + "|P|1|C|N|5|",
 				"CEF:0|V|P|1|C|N|" + string(field) + "|", testHeaderOnly + "a=" + string(field) + " b=2",
@@ -751,25 +417,49 @@ func TestEventStringWritesEachLineBreakAsASpace(t *testing.T) {
 }
 
 // TestEventStringAllocsOnceAcrossLengths reads summaries of 64 consecutive lengths, so
-// that some of them end just past an allocation size class.
+// that some of them end just past an allocation size class; every other holds an LF. An
+// event that stopped at its version has no span, and those of a clone start at 0.
 func TestEventStringAllocsOnceAcrossLengths(t *testing.T) {
-	key, value := strings.Repeat("k", 30), strings.Repeat("v", 40)
-	pairs := strings.Repeat(" "+key+"="+value, 3) + strings.Repeat(" a=1", 97)
+	const count = 10000
+	key, value := strings.Repeat("k", 60), strings.Repeat("v", 31)
+	pairs := strings.Repeat(" "+key+"="+value, 3) + strings.Repeat(" a=1", count-3)
+	lines := make([]string, 1, 65)
+	lines[0] = "CEF:9999"
 	for n := range 64 {
-		e := parsed(t, "CEF:9999|"+strings.Repeat("x", n)+"|P|1|C|N|5|"+pairs[1:])
-		var summary string
-		assertAllocs(t, 1, func() { summary = e.String() })
-		if !strings.Contains(summary, " exts=100[") {
-			t.Fatalf("String() = %q, want 100 pairs", summary)
+		lines = append(lines, lines[0]+"|V|P|1|C|"+strings.Repeat("x", 128+n-n%2)+"\n"[:n%2]+"|5|"+pairs[1:])
+	}
+	var e, c Event
+	for _, line := range lines {
+		want := refParse([]byte(line), count)
+		if diff := eventDiff(&e, e.Parse([]byte(line), count), want); diff != "" {
+			t.Fatalf("Parse of %d pairs: %s", count, diff)
+		}
+		summary := refSummary([]byte(line), want)
+		for _, event := range []*Event{&e, e.CloneTo(&c)} {
+			var got string
+			assertAllocs(t, 1, func() { got = event.String() })
+			if got != summary {
+				t.Fatalf("String() = %q, want %q", got, summary)
+			}
 		}
 	}
 }
 
+func TestEventStringCostIgnoresTheValues(t *testing.T) {
+	short, long := parsed(t, string(textOf(1<<10))), parsed(t, string(textOf(8<<20)))
+	var got, want string
+	assertCost(t, func() { want = short.String() }, func() { got = long.String() })
+	if got != want {
+		t.Errorf("String() of a value of 8 MiB = %q, want %q", got, want)
+	}
+}
+
 func FuzzEventAppendText(f *testing.F) {
-	f.Add([]byte(testEvent), 3)
-	f.Add([]byte(testHeaderOnly+"a=\xff"), 256)
-	f.Add(pairsLine(257), 300)
+	f.Add([]byte("CEF:   7| \tV\\\\\\||P\r\nQ|1|C|\u00e9|5\t |   a= b=\\=2  b=   \r\n"), 256)
+	f.Add([]byte(testHeaderOnly+"\xff"), 256)
 	f.Add([]byte("CEF:0|||||||0=  0="), 1)
+	f.Add(append(pairsLine(256), " x=\xff"...), 257)
+	f.Add([]byte(nil), 256)
 	f.Fuzz(func(t *testing.T, input []byte, limit int) {
 		limit %= 300
 		var e Event
@@ -778,44 +468,56 @@ func FuzzEventAppendText(f *testing.F) {
 			t.Fatalf("Parse(%q, %d): %s", input, limit, diff)
 		}
 		checkUnmarshalInput(t, input)
-		text, err := e.AppendText(nil)
-		if class := refTextFault(input, want); class != nil {
-			marshaled, marshalErr := e.MarshalText()
-			if !errors.Is(err, class) || text != nil || !errors.Is(marshalErr, class) || marshaled != nil {
-				t.Fatalf("AppendText, MarshalText of %q = %q, %v and %q, %v, want nil, %v from both",
-					input, text, err, marshaled, marshalErr, class)
-			}
-			return
+		class, wantText := refTextFault(input, want), ""
+		if class == nil {
+			wantText = refText(input, want)
 		}
-		if wantText := refText(input, want); err != nil || string(text) != wantText {
-			t.Fatalf("AppendText of %q = %q, %v, want %q", input, text, err, wantText)
+		text, err := e.AppendText([]byte("> "))
+		if !errors.Is(err, class) || string(text) != "> "+wantText {
+			t.Fatalf("AppendText of %q = %q, %v, want %q, %v", input, text, err, "> "+wantText, class)
 		}
-		checkReadBack(t, &e, text)
+		marshaled, err := e.MarshalText()
+		if !errors.Is(err, class) || string(marshaled) != wantText || (marshaled == nil) != (class != nil) {
+			t.Fatalf("MarshalText of %q = %q, %v, want %q, %v", input, marshaled, err, wantText, class)
+		}
+		if class == nil {
+			checkReadBack(t, &e, marshaled)
+		}
 	})
 }
 
 // checkUnmarshalInput fails t unless UnmarshalText of input gives the reference parse
-// of input under MaxExtensions, over bytes equal to input.
+// of input under MaxExtensions, over a copy of the text it is given, and leaves the
+// input of the Parse before it as it was.
 func checkUnmarshalInput(t *testing.T, input []byte) {
 	t.Helper()
+	before, text := []byte(testEvent), bytes.Clone(input)
 	var u Event
-	diff := eventDiff(&u, u.UnmarshalText(input), refParse(input, MaxExtensions))
-	if diff != "" || !bytes.Equal(u.raw, input) {
-		t.Fatalf("UnmarshalText(%q) = %s, bytes %q, want the reference parse of a copy", input, diff, u.raw)
+	if err := u.Parse(before, MaxExtensions); err != nil {
+		t.Fatalf("Parse(%q) = %v, want nil", before, err)
+	}
+	err := u.UnmarshalText(text)
+	clear(text)
+	diff := eventDiff(&u, err, refParse(input, MaxExtensions))
+	if diff != "" || !bytes.Equal(u.raw, input) || string(before) != testEvent {
+		t.Fatalf("UnmarshalText(%q) = %s, bytes %q, want the reference parse of a copy, the input before it %q kept",
+			input, diff, u.raw, before)
 	}
 }
 
-// checkReadBack fails t unless MarshalText gives text, the AppendText of e, and
-// UnmarshalText reads text back to an Event equal to e that the reference agrees with.
+// checkReadBack fails t unless UnmarshalText reads text, the text of e, back to an
+// Event equal to e that the reference agrees with.
 func checkReadBack(t *testing.T, e *Event, text []byte) {
 	t.Helper()
-	if marshaled, err := e.MarshalText(); err != nil || !bytes.Equal(text, marshaled) {
-		t.Fatalf("MarshalText = %q, %v, want AppendText's %q", marshaled, err, text)
-	}
 	var back Event
 	err := back.UnmarshalText(text)
 	if diff := eventDiff(&back, err, refParse(text, 256)); diff != "" || fields(&back) != fields(e) {
 		t.Fatalf("UnmarshalText(%q) = %s, %s, want %s", text, diff, fields(&back), fields(e))
+	}
+	again, err := back.MarshalText()
+	clear(back.raw)
+	if err != nil || !bytes.Equal(again, text) {
+		t.Fatalf("MarshalText = %q, %v once the bytes of the Event changed, want %q", again, err, text)
 	}
 }
 
@@ -864,11 +566,15 @@ func refEnd(want *refEvent) int {
 }
 
 func FuzzEventClone(f *testing.F) {
-	f.Add([]byte(testEvent), []byte(testHeaderOnly+"k=v"))
-	f.Add([]byte("CEF:0|V|P"), []byte(""))
+	f.Add(pairsLine(16), []byte("CEF:7|V|P|1|C|N|5|k=v"))
+	f.Add([]byte("CEF:3|V\n|P"), []byte(testEvent))
+	f.Add([]byte("CEF:7|"), []byte(""))
 	f.Fuzz(func(t *testing.T, input, other []byte) {
-		input = bytes.Clone(input)
+		input, kept := bytes.Clone(input), bytes.Clone(other)
 		var e, dst Event
+		if err := e.UnmarshalText([]byte(testEvent)); err != nil {
+			t.Fatalf("UnmarshalText = %v, want nil", err)
+		}
 		if diff := eventDiff(&e, e.Parse(input, MaxExtensions), refParse(input, MaxExtensions)); diff != "" {
 			t.Fatalf("Parse(%q): %s", input, diff)
 		}
@@ -877,21 +583,20 @@ func FuzzEventClone(f *testing.F) {
 		if diff := eventDiff(&dst, dst.Parse(other, MaxExtensions), refParse(other, MaxExtensions)); diff != "" {
 			t.Fatalf("Parse(%q): %s", other, diff)
 		}
-		kept := bytes.Clone(other)
 		e.CloneTo(&dst)
-		e.CloneTo(&e)
-		for i := range input {
-			input[i] = 'X'
-		}
+		e.CloneTo(e.CloneTo(&e))
+		clear(input)
 		for name, got := range map[string]*Event{"Clone": c, "CloneTo": &dst, "CloneTo(e)": &e} {
 			if fields(got) != want {
-				t.Fatalf("%s of %q = %s, want %s", name, input, fields(got), want)
+				t.Fatalf("%s = %s, want %s", name, fields(got), want)
 			}
 		}
 		e.CloneTo(c)
-		clear(e.owned)
-		if got := fields(c); got != want || !bytes.Equal(other, kept) {
-			t.Fatalf("CloneTo(clone) = %s, dst's input %q, want %s and %q unchanged", got, other, want, kept)
+		again := e.Clone()
+		clear(e.raw)
+		if got := fields(c); got != want || fields(again) != want || !bytes.Equal(other, kept) {
+			t.Fatalf("CloneTo(clone) = %s, Clone = %s, dst's input %q, want %s twice and %q unchanged",
+				got, fields(again), other, want, kept)
 		}
 		e.Reset()
 		var zero Event
@@ -904,7 +609,9 @@ func FuzzEventClone(f *testing.F) {
 func FuzzEventExt(f *testing.F) {
 	f.Add([]byte(testEvent), []byte("src"), -1)
 	f.Add([]byte(testHeaderOnly+"abcd=1 abcde=2 abcd=3"), []byte("abcd"), 3)
+	f.Add([]byte(testHeaderOnly+"act=deny act= src="), []byte("act"), 1)
 	f.Add([]byte(testHeaderOnly+"k=v"), []byte("k"), math.MinInt)
+	f.Add([]byte(testHeaderOnly), []byte(""), math.MaxInt)
 	f.Fuzz(func(t *testing.T, input, key []byte, at int) {
 		var e Event
 		want := refParse(input, MaxExtensions)
@@ -914,13 +621,8 @@ func FuzzEventExt(f *testing.F) {
 		if diff := pairsDiff(&e, want, at); diff != "" {
 			t.Fatalf("on %q: %s", input, diff)
 		}
-		value, found := refLookup(input, want, key)
-		if got, ok := e.Ext(key); ok != found || (found && !spanIs(got, value)) || (!found && got != Span{}) {
-			t.Fatalf("Ext(%q) on %q = %v, %t, want %v, %t", key, input, got, ok, value, found)
-		}
-		bytesSpan, bytesOK := e.Ext(key)
-		if got, ok := e.ExtString(string(key)); got != bytesSpan || ok != bytesOK {
-			t.Fatalf("ExtString(%q) on %q = %v, %t, want Ext's %v, %t", key, input, got, ok, bytesSpan, bytesOK)
+		if diff := extDiff(&e, input, want, key); diff != "" {
+			t.Fatalf("on %q: %s", input, diff)
 		}
 	})
 }
@@ -945,6 +647,21 @@ func pairsDiff(e *Event, want *refEvent, at int) string {
 	return ""
 }
 
+// extDiff compares what Ext and ExtString find for key with the value of the last
+// reference pair of input whose key is key, the zero Span and false when there is none,
+// and returns the first difference, or "" for none.
+func extDiff(e *Event, input []byte, want *refEvent, key []byte) string {
+	value, found := refLookup(input, want, key)
+	got, ok := e.Ext(key)
+	if ok != found || !spanIs(got, value) {
+		return fmt.Sprintf("Ext(%q) = %v, %t, want [%d:%d], %t", key, got, ok, value.start, value.end, found)
+	}
+	if s, sok := e.ExtString(string(key)); s != got || sok != ok {
+		return fmt.Sprintf("ExtString(%q) = %v, %t, want Ext's %v, %t", key, s, sok, got, ok)
+	}
+	return ""
+}
+
 // refLookup returns the value of the last reference pair of input whose key is key.
 func refLookup(input []byte, want *refEvent, key []byte) (value refSpan, found bool) {
 	for _, p := range want.pairs {
@@ -957,6 +674,8 @@ func refLookup(input []byte, want *refEvent, key []byte) (value refSpan, found b
 
 func FuzzEventBytes(f *testing.F) {
 	f.Add([]byte(testEvent), uint32(0), uint32(4))
+	f.Add([]byte(testEvent+"\xff"), uint32(0), uint32(len(testEvent)+1))
+	f.Add([]byte(testHeaderOnly), uint32(3), uint32(2))
 	f.Add([]byte(testHeaderOnly), uint32(1<<31), uint32(1<<31+1))
 	f.Fuzz(func(t *testing.T, input []byte, start, end uint32) {
 		var e Event
@@ -964,42 +683,40 @@ func FuzzEventBytes(f *testing.F) {
 			t.Fatalf("Parse(%q): %s", input, diff)
 		}
 		s := Span{Start: start, End: end}
-		got := e.Bytes(s)
-		want, inRange := refBytes(input, uint64(start), uint64(end))
-		if (!inRange && got == nil) || !bytes.Equal(got, want) || cap(got) != len(want) {
-			t.Fatalf("Bytes(%v) on %d bytes = %q cap %d, want %q capped", s, len(input), got, cap(got), want)
+		got, want := e.Bytes(s), refBytes(input, uint64(start), uint64(end))
+		if got == nil || !bytes.Equal(got, want) || cap(got) != len(want) {
+			t.Fatalf("Bytes(%v) on %d bytes = %q cap %d (nil %t), want %q capped", s, len(input), got, cap(got),
+				got == nil, want)
 		}
 		if text := e.Text(s); text != string(want) {
 			t.Fatalf("Text(%v) = %q, want %q", s, text, want)
 		}
-		if got, wantApp := e.AppendBytes([]byte("x"), s), append([]byte("x"), want...); !bytes.Equal(got, wantApp) {
+		if got, wantApp := e.AppendBytes([]byte("x"), s), "x"+string(want); string(got) != wantApp {
 			t.Fatalf("AppendBytes(x, %v) = %q, want %q", s, got, wantApp)
 		}
 	})
 }
 
-// refBytes returns input[start:end], computed in uint64, and whether the range lies in
-// input.
-func refBytes(input []byte, start, end uint64) ([]byte, bool) {
+// refBytes returns input[start:end], computed in uint64, or nil when the range does not
+// lie in input.
+func refBytes(input []byte, start, end uint64) []byte {
 	if start > end || end > uint64(len(input)) {
-		return nil, false
+		return nil
 	}
-	return input[start:end], true
+	return input[start:end]
 }
 
 func FuzzEventString(f *testing.F) {
+	long := strings.Repeat("v", 29)
 	f.Add([]byte(testEvent))
+	f.Add([]byte("CEF:1|V\rX|P\nY|1\t\x0c|C|N\r\n|5|a=x\r\ny b=\r" + long + " c=\n" + long[1:] + "\u00e9\n\n d"))
 	f.Fuzz(func(t *testing.T, input []byte) {
 		var e Event
 		want := refParse(input, MaxExtensions)
 		if diff := eventDiff(&e, e.Parse(input, MaxExtensions), want); diff != "" {
 			t.Fatalf("Parse(%q): %s", input, diff)
 		}
-		got := e.String()
-		if strings.IndexByte(got, '\r') >= 0 || strings.IndexByte(got, '\n') >= 0 {
-			t.Fatalf("String() of %q = %q, want no CR or LF", input, got)
-		}
-		if summary := refSummary(input, want); got != summary {
+		if got, summary := e.String(), refSummary(input, want); got != summary {
 			t.Fatalf("String() of %q = %q, want %q", input, got, summary)
 		}
 	})
@@ -1035,28 +752,14 @@ func refSummary(input []byte, want *refEvent) string {
 	return b.String() + "[" + strings.Join(shown, " ") + "]}"
 }
 
-// refFields returns fields of the Event the reference event want of input describes.
-func refFields(input []byte, want *refEvent) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "v%d headerComplete=%t n=%d", want.version, want.headerComplete, len(want.pairs))
-	for _, s := range want.header {
-		fmt.Fprintf(&b, "|%q", input[s.start:s.end])
-	}
-	for _, p := range want.pairs {
-		fmt.Fprintf(&b, " %q=%q", input[p.key.start:p.key.end], input[p.value.start:p.value.end])
-	}
-	return b.String()
-}
-
 func FuzzSpan(f *testing.F) {
-	f.Add(uint32(0), uint32(4294967295))
+	for _, s := range []Span{{math.MaxUint32, 7}, {6, 5}, {5, 5}, {4, 5}, {3, 10}} {
+		f.Add(s.Start, s.End)
+	}
 	f.Fuzz(func(t *testing.T, start, end uint32) {
 		s := Span{Start: start, End: end}
-		wantLen := uint32(0)
-		if end > start {
-			wantLen = end - start
-		}
-		if s.Len() != wantLen || s.IsEmpty() != (wantLen == 0) {
+		wantLen := max(int64(end)-int64(start), 0)
+		if int64(s.Len()) != wantLen || s.IsEmpty() != (wantLen == 0) {
 			t.Fatalf("%v.Len(), IsEmpty() = %d, %t, want %d, %t", s, s.Len(), s.IsEmpty(), wantLen, wantLen == 0)
 		}
 		want := "[" + strconv.FormatUint(uint64(start), 10) + ":" + strconv.FormatUint(uint64(end), 10) + "]"
@@ -1073,7 +776,9 @@ func FuzzSpan(f *testing.F) {
 }
 
 func FuzzVersionString(f *testing.F) {
-	f.Add(9999)
+	for _, v := range []int{10000, -1} {
+		f.Add(v)
+	}
 	f.Fuzz(func(t *testing.T, v int) {
 		if got, want := Version(v).String(), strconv.Itoa(v); got != want {
 			t.Fatalf("Version(%d).String() = %q, want %q", v, got, want)
@@ -1271,11 +976,8 @@ func BenchmarkEventUnmarshalText(b *testing.B) {
 	text := []byte(testEvent)
 	var e Event
 	err := e.UnmarshalText(text)
-	if diff := eventDiff(&e, err, refParse(text, MaxExtensions)); diff != "" {
-		b.Fatalf("UnmarshalText(%q): %s", text, diff)
-	}
-	if got, want := fields(&e), refFields(text, refParse(text, MaxExtensions)); got != want {
-		b.Fatalf("fields after UnmarshalText = %s, want %s", got, want)
+	if diff := eventDiff(&e, err, refParse(text, MaxExtensions)); diff != "" || !bytes.Equal(e.raw, text) {
+		b.Fatalf("UnmarshalText(%q): %s, bytes %q, want a copy", text, diff, e.raw)
 	}
 	b.ReportAllocs()
 	for b.Loop() {

@@ -1,117 +1,12 @@
 package cef
 
 import (
+	"bytes"
 	"fmt"
 	"strconv"
 	"strings"
 	"testing"
 )
-
-// severityTable is the severity classification written as literals: the field, and
-// the level name, the number and the validity SeverityLevel gives.
-func severityTable() []struct {
-	field string
-	name  string
-	num   int
-	ok    bool
-} {
-	return []struct {
-		field string
-		name  string
-		num   int
-		ok    bool
-	}{
-		{"0", "Unknown", 0, true},
-		{"1", "Low", 1, true},
-		{"2", "Low", 2, true},
-		{"3", "Low", 3, true},
-		{"4", "Medium", 4, true},
-		{"5", "Medium", 5, true},
-		{"6", "Medium", 6, true},
-		{"7", "High", 7, true},
-		{"8", "High", 8, true},
-		{"9", "Very-High", 9, true},
-		{"10", "Very-High", 10, true},
-		{"Unknown", "Unknown", 0, true},
-		{"unknown", "Unknown", 0, true},
-		{"UNKNOWN", "Unknown", 0, true},
-		{"Low", "Low", 3, true},
-		{"lOw", "Low", 3, true},
-		{"Medium", "Medium", 6, true},
-		{"MEDIUM", "Medium", 6, true},
-		{"High", "High", 8, true},
-		{"high", "High", 8, true},
-		{"Very-High", "Very-High", 10, true},
-		{"very-high", "Very-High", 10, true},
-		{"VERY-HIGH", "Very-High", 10, true},
-		{"", "Unknown", 0, false},
-		{"x", "Unknown", 0, false},
-		{"/", "Unknown", 0, false},
-		{":", "Unknown", 0, false},
-		{"11", "Unknown", 0, false},
-		{"05", "Unknown", 0, false},
-		{"-1", "Unknown", 0, false},
-		{" 5", "Unknown", 0, false},
-		{"5 ", "Unknown", 0, false},
-		{"Very High", "Unknown", 0, false},
-		{"Very\rHigh", "Unknown", 0, false},
-		{"Very-Hig", "Unknown", 0, false},
-		{"Unknow", "Unknown", 0, false},
-		{"Hig", "Unknown", 0, false},
-		{"Lov", "Unknown", 0, false},
-		{"Medius", "Unknown", 0, false},
-		{"Critical", "Unknown", 0, false},
-	}
-}
-
-func TestEventSeverityLevelClassifiesTheField(t *testing.T) {
-	for _, tc := range severityTable() {
-		var e Event
-		line := "CEF:0|V|P|1|C|N|" + tc.field + "|"
-		if err := e.Parse([]byte(line), MaxExtensions); err != nil {
-			t.Fatalf("Parse(%q) = %v, want nil", line, err)
-		}
-		level, num, ok := e.SeverityLevel()
-		if level.String() != tc.name || num != tc.num || ok != tc.ok {
-			t.Errorf("SeverityLevel() of %q = %v, %d, %t, want %s, %d, %t",
-				tc.field, level, num, ok, tc.name, tc.num, tc.ok)
-		}
-	}
-}
-
-func TestEventSeverityLevelOfTheZeroEvent(t *testing.T) {
-	var e Event
-	if level, num, ok := e.SeverityLevel(); level != LevelUnknown || num != 0 || ok {
-		t.Errorf("SeverityLevel() of the zero Event = %v, %d, %t, want Unknown, 0, false", level, num, ok)
-	}
-}
-
-func TestLevelStringNames(t *testing.T) {
-	for _, tc := range []struct {
-		level Level
-		want  string
-	}{
-		{LevelUnknown, "Unknown"},
-		{LevelLow, "Low"},
-		{LevelMedium, "Medium"},
-		{LevelHigh, "High"},
-		{LevelVeryHigh, "Very-High"},
-		{5, "Level(5)"},
-		{255, "Level(255)"},
-	} {
-		if got := tc.level.String(); got != tc.want {
-			t.Errorf("Level(%d).String() = %q, want %q", uint8(tc.level), got, tc.want)
-		}
-	}
-}
-
-func TestLevelConstantsAreOrdered(t *testing.T) {
-	for i, l := range []Level{LevelUnknown, LevelLow, LevelMedium, LevelHigh, LevelVeryHigh} {
-		if int(l) != i {
-			t.Errorf("level %v = %d, want %d", l, l, i)
-		}
-	}
-}
 
 func TestEventSeverityLevelAllocs(t *testing.T) {
 	var e Event
@@ -119,8 +14,10 @@ func TestEventSeverityLevelAllocs(t *testing.T) {
 		t.Fatalf("Parse = %v, want nil", err)
 	}
 	assertAllocs(t, 0, func() { _, _, _ = e.SeverityLevel() })
-	assertAllocs(t, 0, func() { _ = LevelVeryHigh.String() })
-	assertAllocs(t, 1, func() { _ = Level(200).String() })
+	var name string
+	assertAllocs(t, 0, func() { name = LevelVeryHigh.String() })
+	assertAllocs(t, 1, func() { name = Level(200).String() })
+	_ = name
 }
 
 // refSeverityLevel classifies a severity field by the documented table: the level name,
@@ -153,8 +50,17 @@ func isASCII(s string) bool {
 }
 
 func FuzzEventSeverityLevel(f *testing.F) {
-	for _, tc := range severityTable() {
-		f.Add(tc.field)
+	for _, field := range []string{
+		"uNKNOWN", "lOW", "mEDIUM", "hIGH", "vERY-hIGH", "/", ":", "05", "11", "+5", " 5", "5 ",
+		"Very\rHigh", "VeryHigh", "Un\u212anown",
+	} {
+		f.Add(field)
+	}
+	for _, name := range []string{"Unknown", "Low", "Medium", "High", "Very-High"} {
+		for i := range len(name) {
+			f.Add(name[:i] + string(name[i]-1) + name[i+1:])
+			f.Add(name[:i] + string(name[i]+1) + name[i+1:])
+		}
 	}
 	f.Fuzz(func(t *testing.T, field string) {
 		if strings.ContainsAny(field, `|\`) {
@@ -175,8 +81,9 @@ func FuzzEventSeverityLevel(f *testing.F) {
 }
 
 func FuzzLevelString(f *testing.F) {
-	f.Add(uint8(0))
-	f.Add(uint8(9))
+	for _, n := range []uint8{0, 1, 2, 3, 4, 5, 255} {
+		f.Add(n)
+	}
 	f.Fuzz(func(t *testing.T, n uint8) {
 		names := [...]string{"Unknown", "Low", "Medium", "High", "Very-High"}
 		want := "Level(" + strconv.Itoa(int(n)) + ")"
@@ -206,6 +113,17 @@ func BenchmarkEventSeverityLevel(b *testing.B) {
 			}
 		})
 	}
+}
+
+func BenchmarkFoldMatch(b *testing.B) {
+	benchForms(b, bytes.Fields([]byte("Medium medium MEDIUM Podium Medius")),
+		func(text []byte) bool { return foldMatch(text, "medium") },
+		func(text []byte) bool { return bytes.EqualFold(text, []byte("medium")) })
+}
+
+func BenchmarkIsLow(b *testing.B) {
+	benchForms(b, bytes.Fields([]byte("Low low LOW Row Law Lov")), isLow,
+		func(text []byte) bool { return bytes.EqualFold(text, []byte("low")) })
 }
 
 func BenchmarkLevelString(b *testing.B) {

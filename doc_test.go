@@ -4,9 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -16,15 +13,8 @@ import (
 	"time"
 )
 
-// Literals the test files share.
-const (
-	testMsgHelloWorld = "hello world"
-	testHeaderOnly    = "CEF:0|Vendor|Product|1.0|100|Name|5|"
-)
-
-// warmRuns is how many times assertAllocs runs f before it counts, which
-// grows the storage the tested Event keeps.
-const warmRuns = 4
+// testHeaderOnly is a header of six named fields, without pairs.
+const testHeaderOnly = "CEF:0|Vendor|Product|1.0|100|Name|5|"
 
 // countRuns is how many runs assertAllocs averages.
 const countRuns = 100
@@ -35,17 +25,14 @@ func raceEnabled() bool {
 	return info != nil && slices.Contains(info.Settings, debug.BuildSetting{Key: "-race", Value: "true"})
 }
 
-// assertAllocs fails t unless f allocates want times per run, after a warm-up
-// that grows the storage f reuses. The race detector changes allocation counts,
-// so under it f runs once, unchecked.
+// assertAllocs fails t unless f allocates want times per run, after the warm-up run of
+// testing.AllocsPerRun, which grows the storage f reuses. The race detector changes
+// allocation counts, so under it f runs once, unchecked.
 func assertAllocs(t *testing.T, want float64, f func()) {
 	t.Helper()
 	if raceEnabled() {
 		f()
 		return
-	}
-	for range warmRuns {
-		f()
 	}
 	if got := testing.AllocsPerRun(countRuns, f); got != want {
 		t.Errorf("allocs per run = %.0f, want %.0f", got, want)
@@ -61,24 +48,36 @@ func heapCell[T any](b *testing.B) *T {
 	return cell
 }
 
-// sharedWordAt is the one generic form that could replace wordAt and textWord.
-func sharedWordAt[T Text](s T, p int) uint64 {
-	tail := min(p, len(s)-scanBytes)
-	b := s[tail : tail+scanBytes]
-	w := uint64(b[0]) | uint64(b[1])<<lane1 | uint64(b[2])<<lane2 | uint64(b[3])<<lane3 |
-		uint64(b[4])<<lane4 | uint64(b[5])<<lane5 | uint64(b[6])<<lane6 | uint64(b[7])<<lane7
-	return w >> ((p - tail) * laneBits)
+// benchTexts returns 64 texts of different lengths: the first bytes of head, 0, 1 or 4
+// copies of run, and tail.
+func benchTexts(head, run, tail string) [][]byte {
+	texts := make([][]byte, 64)
+	for i := range texts {
+		texts[i] = []byte(head[:i*7%(len(head)+1)] + strings.Repeat(run, i*i%5) + tail)
+	}
+	return texts
 }
 
-// refWord returns the bytes of in from p as a little-endian word, zero past its end.
-func refWord(in string, p int) uint64 {
-	var w uint64
-	for k := range scanBytes {
-		if p+k < len(in) {
-			w |= uint64(in[p+k]) << (laneBits * k)
+// benchForms times own and library, the standard-library form of the same result, over
+// all of texts, after checking that the two agree on each.
+func benchForms[R comparable](b *testing.B, texts [][]byte, own, library func(text []byte) R) {
+	b.Helper()
+	for _, text := range texts {
+		if got, want := own(text), library(text); got != want {
+			b.Fatalf("own form on %q = %v, want the library's %v", text, got, want)
 		}
 	}
-	return w
+	for name, form := range map[string]func(text []byte) R{"Own": own, "Library": library} {
+		b.Run(name, func(b *testing.B) {
+			out := heapCell[R](b)
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, text := range texts {
+					*out = form(text)
+				}
+			}
+		})
+	}
 }
 
 // Bounds of assertCost: a linear walk over costScale times the input may cost
@@ -91,27 +90,27 @@ const (
 	costAttempts = 3
 )
 
-// assertCost fails t unless, in one of costAttempts measures, large takes at most
-// n = costMargin*scale times as long as small and allocates at most n*(b+1) bytes,
-// b being small's; -race only runs both.
-func assertCost(t *testing.T, small, large func(), scale int) {
+// assertCost fails t unless, in one of costAttempts measures, large, over costScale
+// times the input of small, takes at most n = costMargin*costScale times as long and
+// allocates at most n*(b+1) bytes, b being small's; -race only runs both.
+func assertCost(t *testing.T, small, large func()) {
 	t.Helper()
 	if raceEnabled() {
 		small()
 		large()
 		return
 	}
-	bound := float64(costMargin * scale)
+	const bound = costMargin * costScale
 	var got string
 	for range costAttempts {
 		smallTime, smallBytes := costOf(small)
 		largeTime, largeBytes := costOf(large)
-		if largeTime <= time.Duration(bound)*smallTime && float64(largeBytes) <= bound*float64(smallBytes+1) {
+		if largeTime <= bound*smallTime && largeBytes <= bound*(smallBytes+1) {
 			return
 		}
 		got = fmt.Sprintf("%v and %d bytes, against %v and %d", largeTime, largeBytes, smallTime, smallBytes)
 	}
-	t.Errorf("the larger run took %s, want at most %g times the smaller", got, bound)
+	t.Errorf("the larger run took %s, want at most %d times the smaller", got, bound)
 }
 
 // costOf returns the time of the fastest of costTrials runs of f and the bytes
@@ -150,56 +149,6 @@ func pairsLine(n int) []byte {
 		line = append(line, pairValues[i%len(pairValues)]...)
 	}
 	return line
-}
-
-// corpusLine is one line of a testdata file, named by its file and line number.
-type corpusLine struct {
-	name string
-	line []byte
-}
-
-// corpusLines returns every non-empty line of the .cef files under testdata.
-func corpusLines(t *testing.T) []corpusLine {
-	t.Helper()
-	root, err := os.OpenRoot("testdata")
-	if err != nil {
-		t.Fatalf("OpenRoot(testdata) = %v, want nil", err)
-	}
-	defer func() {
-		if closeErr := root.Close(); closeErr != nil {
-			t.Errorf("Close() of testdata = %v, want nil", closeErr)
-		}
-	}()
-	var lines []corpusLine
-	err = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() || filepath.Ext(path) != ".cef" {
-			return walkErr
-		}
-		data, readErr := root.ReadFile(path)
-		if readErr != nil {
-			return fmt.Errorf("reading %s: %w", path, readErr)
-		}
-		lines = append(lines, fileLines(path, data)...)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("WalkDir(testdata) = %v, want nil", err)
-	}
-	if len(lines) == 0 {
-		t.Fatalf("testdata = %d .cef lines, want the vendor corpus", len(lines))
-	}
-	return lines
-}
-
-// fileLines returns the non-empty lines of data, named by path and line number.
-func fileLines(path string, data []byte) []corpusLine {
-	var lines []corpusLine
-	for i, line := range bytes.Split(data, []byte("\n")) {
-		if len(line) > 0 {
-			lines = append(lines, corpusLine{name: path + ":" + strconv.Itoa(i+1), line: line})
-		}
-	}
-	return lines
 }
 
 // refSpan is a byte range [start, end) of the reference parser.

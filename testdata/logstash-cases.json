@@ -17,6 +17,7 @@
     "name": "cef_spec.rb:575 non-key/value extensions",
     "line": "CEF:0|security|threatmanager|1.0|100|trojan successfully stopped|10|this is in the extensions space but it is not valid because it is not equals-separated key/value",
     "fault": "ErrExtKey",
+    "position": 68,
     "version": 0,
     "header": ["security", "threatmanager", "1.0", "100", "trojan successfully stopped", "10"]
   },

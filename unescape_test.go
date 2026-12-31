@@ -7,15 +7,6 @@ import (
 	"testing"
 )
 
-// Fixtures of the unescape tests: a trailing backslash, unknown escapes and a pipe that
-// no backslash escapes.
-const (
-	testBackslashTrailing   = `test\`
-	testHeaderUnknownEscape = `test\n kept`
-	testExtUnknownEscape    = `test\x kept`
-	testPipeNotEscaped      = "contains | pipe"
-)
-
 // refUnescape decodes each escape pair of table left to right and keeps any other
 // backslash as a literal byte.
 func refUnescape(raw []byte, table map[byte]byte) []byte {
@@ -41,128 +32,63 @@ func refValueEscapes() map[byte]byte {
 	return map[byte]byte{'=': '=', '\\': '\\', 'n': '\n', 'r': '\r'}
 }
 
-func TestUnescapeHeaderDecodes(t *testing.T) {
-	for _, tc := range []struct{ raw, want string }{
-		{testMsgHelloWorld, testMsgHelloWorld},
-		{`a\|b`, "a|b"},
-		{`a\\b`, `a\b`},
-		{`\\\|`, `\|`},
-		{testHeaderUnknownEscape, testHeaderUnknownEscape},
-		{testBackslashTrailing, testBackslashTrailing},
-		{testPipeNotEscaped, testPipeNotEscaped},
-		{`a\=b`, `a\=b`},
-	} {
-		if got := UnescapeHeader([]byte(tc.raw), nil); string(got) != tc.want {
-			t.Errorf("UnescapeHeader(%q) = %q, want %q", tc.raw, got, tc.want)
-		}
-	}
-}
-
-func TestUnescapeExtValueDecodes(t *testing.T) {
-	for _, tc := range []struct{ raw, want string }{
-		{testMsgHelloWorld, testMsgHelloWorld},
-		{`a\=b`, "a=b"},
-		{`a\\b`, `a\b`},
-		{`line\nnext\r`, "line\nnext\r"},
-		{testExtUnknownEscape, testExtUnknownEscape},
-		{testBackslashTrailing, testBackslashTrailing},
-		{`a\|b`, `a\|b`},
-		{`\\\\\=`, `\\=`},
-	} {
-		if got := UnescapeExtValue([]byte(tc.raw), nil); string(got) != tc.want {
-			t.Errorf("UnescapeExtValue(%q) = %q, want %q", tc.raw, got, tc.want)
-		}
-	}
-}
-
 func TestUnescapeCleanRawIsACappedView(t *testing.T) {
-	buf := []byte("clean value and more")
-	raw := buf[:11]
+	raw := []byte("clean value and more")[:11]
 	for name, f := range map[string]func(raw, dst []byte) []byte{
 		"UnescapeHeader": UnescapeHeader, "UnescapeExtValue": UnescapeExtValue,
 	} {
-		got := f(raw, nil)
-		if &got[0] != &raw[0] || len(got) != 11 || cap(got) != 11 {
+		if got := f(raw, make([]byte, 0, 64)); &got[0] != &raw[0] || len(got) != 11 || cap(got) != 11 {
 			t.Errorf("%s(%q) = len %d cap %d, want raw itself with capacity 11", name, raw, len(got), cap(got))
 		}
-		_ = append(got, 'X')
-		if string(buf) != "clean value and more" {
-			t.Errorf("%s: input after an append to the view = %q, want %q", name, buf, "clean value and more")
+		if got := f(raw[:0], nil); got == nil {
+			t.Errorf("%s of no bytes = nil, want raw itself", name)
 		}
-	}
-}
-
-func TestUnescapeDecodesInPlace(t *testing.T) {
-	for name, f := range map[string]func(raw, dst []byte) []byte{
-		"UnescapeHeader": UnescapeHeader, "UnescapeExtValue": UnescapeExtValue,
-	} {
-		raw := []byte(`a\\b\|c\=d\ne`)
-		want := string(f(bytes.Clone(raw), nil))
-		if got := f(raw, raw[:0]); string(got) != want || &got[0] != &raw[0] {
-			t.Errorf("%s in place = %q, want %q over the input", name, got, want)
-		}
-	}
-}
-
-func TestUnescapeGrowsDst(t *testing.T) {
-	raw := []byte(`x\=` + strings.Repeat("y", 100))
-	held := []byte("abcd")
-	got := UnescapeExtValue(raw, held[:0])
-	if string(got) != "x="+strings.Repeat("y", 100) {
-		t.Fatalf("UnescapeExtValue = %q, want the decoded value", got)
-	}
-	if cap(got) < len(raw) || string(held) != "abcd" {
-		t.Errorf("UnescapeExtValue into 4 bytes = capacity %d, dst %q, want room for %d and dst kept",
-			cap(got), held, len(raw))
 	}
 }
 
 func TestUnescapeAllocs(t *testing.T) {
-	clean := []byte(testMsgHelloWorld)
-	escaped := []byte(`a\=b\\c\nd`)
-	dst := make([]byte, 0, 64)
-	assertAllocs(t, 0, func() { _ = UnescapeHeader(clean, nil) })
-	assertAllocs(t, 0, func() { _ = UnescapeExtValue(clean, nil) })
-	assertAllocs(t, 0, func() { _ = UnescapeHeader(escaped, dst) })
-	assertAllocs(t, 0, func() { _ = UnescapeExtValue(escaped, dst) })
-	assertAllocs(t, 1, func() { _ = UnescapeExtValue(escaped, nil) })
-	assertAllocs(t, 1, func() { _ = UnescapeHeader(escaped, nil) })
-}
-
-func TestUnescapeHeaderCostIsLinear(t *testing.T) {
-	assertDecodeCost(t, "UnescapeHeader", UnescapeHeader, []string{`\\`, `\x`, `\|a`, "plain"})
-}
-
-func TestUnescapeExtValueCostIsLinear(t *testing.T) {
-	assertDecodeCost(t, "UnescapeExtValue", UnescapeExtValue, []string{`\\`, `\x`, `\=a`, "plain"})
-}
-
-// assertDecodeCost fails t unless decode, named name, reads 4096 and 4096*costScale
-// copies of each of units at a cost linear in their length.
-func assertDecodeCost(t *testing.T, name string, decode func(raw, dst []byte) []byte, units []string) {
-	t.Helper()
-	for _, unit := range units {
-		small, large := []byte(strings.Repeat(unit, 4096)), []byte(strings.Repeat(unit, 4096*costScale))
-		dst := make([]byte, 0, len(large))
-		var out []byte
-		assertCost(t, func() { out = decode(small, dst) }, func() { out = decode(large, dst) }, costScale)
-		if len(out) == 0 || t.Failed() {
-			t.Fatalf("%s(%d x %q) = %d bytes, failed %t, want some and a linear cost",
-				name, 4096*costScale, unit, len(out), t.Failed())
+	clean, raw := []byte("clean"), []byte(`\x1234567`) // raw decodes to as many bytes
+	for name, f := range map[string]func(raw, dst []byte) []byte{
+		"UnescapeHeader": UnescapeHeader, "UnescapeExtValue": UnescapeExtValue,
+	} {
+		dst, own := append(make([]byte, 0, len(raw)+1), "held"...), bytes.Clone(raw)
+		over, inPlace, grown := clean, clean, clean
+		assertAllocs(t, 0, func() { _ = f(clean, nil) })
+		assertAllocs(t, 0, func() { over, inPlace = f(raw, dst), f(own, own[:0]) })
+		assertAllocs(t, 1, func() { grown = f(raw, nil) })
+		if !bytes.Equal(over, raw) || &over[0] != &dst[0] || cap(over) != cap(dst) || !bytes.Equal(grown, raw) {
+			t.Errorf("%s(%q) = %q over dst with room for %d, %q grown, want %q in both and room for %d",
+				name, raw, over, cap(over), grown, raw, cap(dst))
+		}
+		if !bytes.Equal(inPlace, raw) || &inPlace[0] != &own[0] {
+			t.Errorf("%s(%q) in place = %q, want it in raw itself", name, raw, inPlace)
 		}
 	}
 }
 
-func TestUnescapedResolvesEscapeBytes(t *testing.T) {
-	for c, want := range map[byte]byte{'n': '\n', 'r': '\r', '=': '=', '\\': '\\', '|': '|'} {
-		if got := unescaped(c); got != want {
-			t.Errorf("unescaped(%q) = %q, want %q", c, got, want)
+func TestUnescapeCostIsLinear(t *testing.T) {
+	for _, tc := range []struct {
+		name, unit string
+		decode     func(raw, dst []byte) []byte
+	}{
+		{"UnescapeHeader", `\\`, UnescapeHeader},
+		{"UnescapeHeader", "plain", UnescapeHeader},
+		{"UnescapeExtValue", `\x`, UnescapeExtValue},
+	} {
+		small := []byte(`\\` + strings.Repeat(tc.unit, 4096) + `\\`)
+		large := []byte(`\\` + strings.Repeat(tc.unit, 4096*costScale) + `\\`)
+		dst := make([]byte, 0, len(large))
+		var out []byte
+		assertCost(t, func() { out = tc.decode(small, dst) }, func() { out = tc.decode(large, dst) })
+		if len(out) == 0 || t.Failed() {
+			t.Fatalf("%s(%d x %q) = %d bytes, failed %t, want some and a linear cost",
+				tc.name, 4096*costScale, tc.unit, len(out), t.Failed())
 		}
 	}
 }
 
 func FuzzUnescapeHeader(f *testing.F) {
-	for _, s := range []string{testMsgHelloWorld, `a\|b\\c`, testBackslashTrailing, `\\\\\|`} {
+	for _, s := range []string{`a\|b\\c\\\|\`, "\\n\\=\\\n"} {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, raw []byte) {
@@ -171,7 +97,7 @@ func FuzzUnescapeHeader(f *testing.F) {
 }
 
 func FuzzUnescapeExtValue(f *testing.F) {
-	for _, s := range []string{testMsgHelloWorld, `a\=b\\c\n\r`, testBackslashTrailing, testExtUnknownEscape} {
+	for _, s := range []string{`a\=b\\c\n\r\\\=\`, `C:\\new\\run \x\|`} {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, raw []byte) {

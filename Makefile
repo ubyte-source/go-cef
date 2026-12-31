@@ -91,7 +91,7 @@ race-repeat: ## Run the tests RACECOUNT times with the race detector
 fuzz-final: ## Run every fuzz target for FINAL_FUZZTIME
 	$(MAKE) fuzz FUZZTIME=$(FINAL_FUZZTIME)
 
-treecheck: clean ## Fail on an artefact, an untracked non-source file, a fuzz corpus file, an empty directory or a non-LF file
+treecheck: clean ## Fail on an artefact, an untracked non-source file outside testdata, a fuzz corpus file, an empty directory or a non-LF file
 	@out=$$(git status --porcelain=v1 --ignored --untracked-files=all | sed -n 's/^\(??\|!!\) //p' | \
 		awk -v cmds="$$(ls cmd 2>/dev/null)" 'BEGIN { n = split(cmds, c, " "); for (i = 1; i <= n; i++) cmd[c[i]] = 1 }; \
 		{ n = split($$0, p, "/"); b = p[n] }; \

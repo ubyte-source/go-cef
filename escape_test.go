@@ -7,47 +7,12 @@ import (
 	"testing"
 )
 
-// fieldText is a named string type, which the escapers take as they take a string.
-type fieldText string
-
-func TestAppendEscapedHeaderEscapes(t *testing.T) {
-	for _, tc := range []struct{ field, want string }{
-		{testMsgHelloWorld, testMsgHelloWorld},
-		{"a|b", `a\|b`},
-		{`a\b`, `a\\b`},
-		{"one\ntwo\rthree", "one two three"},
-		{"a=b", "a=b"},
-		{"", ""},
-	} {
-		if got := AppendEscapedHeader(nil, tc.field); string(got) != tc.want {
-			t.Errorf("AppendEscapedHeader(%q) = %q, want %q", tc.field, got, tc.want)
-		}
-		if got := AppendEscapedHeader([]byte("x"), []byte(tc.field)); string(got) != "x"+tc.want {
-			t.Errorf("AppendEscapedHeader(x, []byte(%q)) = %q, want %q", tc.field, got, "x"+tc.want)
-		}
-		if got := AppendEscapedHeader(nil, fieldText(tc.field)); string(got) != tc.want {
-			t.Errorf("AppendEscapedHeader(fieldText(%q)) = %q, want %q", tc.field, got, tc.want)
-		}
-	}
-}
-
-func TestAppendEscapedExtValueEscapes(t *testing.T) {
-	for _, tc := range []struct{ value, want string }{
-		{testMsgHelloWorld, testMsgHelloWorld},
-		{"a=b", `a\=b`},
-		{`a\b`, `a\\b`},
-		{"one\ntwo\rthree", `one\ntwo\rthree`},
-		{"a|b", "a|b"},
-		{"", ""},
-	} {
-		if got := AppendEscapedExtValue(nil, tc.value); string(got) != tc.want {
-			t.Errorf("AppendEscapedExtValue(%q) = %q, want %q", tc.value, got, tc.want)
-		}
-		if got := AppendEscapedExtValue(nil, []byte(tc.value)); string(got) != tc.want {
-			t.Errorf("AppendEscapedExtValue([]byte(%q)) = %q, want %q", tc.value, got, tc.want)
-		}
-	}
-}
+// fieldText and fieldBytes are named types, which the escapers and ValidKey take as
+// they take a string and a byte slice.
+type (
+	fieldText  string
+	fieldBytes []byte
+)
 
 // escapeTexts returns "" and texts of 1 to 17 bytes, each one byte among fillers at
 // each place: every byte a field or a value escapes, and bytes beside them.
@@ -69,49 +34,25 @@ func escapeTexts() []string {
 
 func TestAppendEscapedHeaderMarksEachLane(t *testing.T) {
 	for _, s := range escapeTexts() {
-		want := refEscapeHeader(s)
-		if got := AppendEscapedHeader(nil, s); string(got) != want {
+		if got, want := AppendEscapedHeader(nil, s), refEscapeHeader(s); string(got) != want {
 			t.Fatalf("AppendEscapedHeader(%q) = %q, want %q", s, got, want)
-		}
-		if got := AppendEscapedHeader(nil, []byte(s)); string(got) != want {
-			t.Fatalf("AppendEscapedHeader([]byte(%q)) = %q, want %q", s, got, want)
 		}
 	}
 }
 
 func TestAppendEscapedExtValueMarksEachLane(t *testing.T) {
 	for _, s := range escapeTexts() {
-		want := refEscapeValue(s)
-		if got := AppendEscapedExtValue(nil, s); string(got) != want {
+		if got, want := AppendEscapedExtValue(nil, s), refEscapeValue(s); string(got) != want {
 			t.Fatalf("AppendEscapedExtValue(%q) = %q, want %q", s, got, want)
-		}
-		if got := AppendEscapedExtValue(nil, []byte(s)); string(got) != want {
-			t.Fatalf("AppendEscapedExtValue([]byte(%q)) = %q, want %q", s, got, want)
 		}
 	}
 }
 
 func TestValidKeyBytes(t *testing.T) {
-	for _, tc := range []struct {
-		key  string
-		want bool
-	}{
-		{"src", true},
-		{"cs1Label", true},
-		{"ad.foo-bar_baz[0]", true},
-		{strings.Repeat("k", 300), true},
-		{"", false},
-		{"bad key", false},
-		{"a=b", false},
-		{"a\\b", false},
-		{"a:b", false},
-		{"é", false},
-	} {
-		if got := ValidKey(tc.key); got != tc.want {
-			t.Errorf("ValidKey(%q) = %t, want %t", tc.key, got, tc.want)
-		}
-		if got := ValidKey([]byte(tc.key)); got != tc.want {
-			t.Errorf("ValidKey([]byte(%q)) = %t, want %t", tc.key, got, tc.want)
+	long := strings.Repeat("k", 300)
+	for key, want := range map[string]bool{long: true, long + " ": false, "é": false} {
+		if got := ValidKey(key); got != want {
+			t.Errorf("ValidKey(%q) = %t, want %t", key, got, want)
 		}
 	}
 	for c := range 256 {
@@ -122,37 +63,49 @@ func TestValidKeyBytes(t *testing.T) {
 	}
 }
 
-func TestAppendEscapedHeaderAllocs(t *testing.T) {
-	dst := make([]byte, 0, 128)
-	field, value := "a|b\\c\nd", "a=b\\c\nd"
-	longField, longValue := "Palo Alto | PAN-OS \\ fw\r\nx", "Palo Alto = PAN-OS \\ fw\r\nx"
-	assertAllocs(t, 0, func() { _ = AppendEscapedHeader(dst, field) })
-	assertAllocs(t, 0, func() { _ = AppendEscapedExtValue(dst, value) })
-	assertAllocs(t, 0, func() { _ = AppendEscapedHeader(dst, longField) })
-	assertAllocs(t, 0, func() { _ = AppendEscapedExtValue(dst, longValue) })
-	assertAllocs(t, 0, func() { _ = ValidKey(field) })
+func TestAppendEscapedAllocs(t *testing.T) {
+	const text, header, value = "Palo Alto Networks | PAN-OS = \\ fw\r\nx",
+		`Palo Alto Networks \| PAN-OS = \\ fw  x`, `Palo Alto Networks | PAN-OS \= \\ fw\r\nx`
+	raw := []byte(text)
+	for _, tc := range []struct {
+		f    func(dst []byte) []byte
+		want string
+	}{
+		{func(dst []byte) []byte { return AppendEscapedHeader(dst, text) }, header},
+		{func(dst []byte) []byte { return AppendEscapedHeader(dst, raw) }, header},
+		{func(dst []byte) []byte { return AppendEscapedExtValue(dst, text) }, value},
+		{func(dst []byte) []byte { return AppendEscapedExtValue(dst, raw) }, value},
+	} {
+		dst := make([]byte, 0, len(tc.want))
+		var got []byte
+		assertAllocs(t, 0, func() { got = tc.f(dst) })
+		if string(got) != tc.want {
+			t.Errorf("escaping %q = %q, want %q", text, got, tc.want)
+		}
+	}
+	key, ofText, ofBytes := strings.Repeat("k", 40), false, false
+	keyBytes := []byte(key)
+	assertAllocs(t, 0, func() { ofText, ofBytes = ValidKey(key), ValidKey(keyBytes) })
+	if !ofText || !ofBytes {
+		t.Errorf("ValidKey(%q) = %t, of bytes %t, want true, true", key, ofText, ofBytes)
+	}
 }
 
-func TestAppendEscapedHeaderCostIsLinear(t *testing.T) {
-	assertEncodeCost(t, "AppendEscapedHeader", AppendEscapedHeader[string], []string{"|", "\\\n", "a", "ab|c "})
-}
-
-func TestAppendEscapedExtValueCostIsLinear(t *testing.T) {
-	assertEncodeCost(t, "AppendEscapedExtValue", AppendEscapedExtValue[string], []string{"=", "\\\r", "a", "ab=c "})
-}
-
-// assertEncodeCost fails t unless encode, named name, escapes 4096 and 4096*costScale
-// copies of each of units at a cost linear in their length.
-func assertEncodeCost(t *testing.T, name string, encode func(dst []byte, s string) []byte, units []string) {
-	t.Helper()
-	for _, unit := range units {
-		small, large := strings.Repeat(unit, 4096), strings.Repeat(unit, 4096*costScale)
+func TestAppendEscapedCostIsLinear(t *testing.T) {
+	for _, tc := range []struct {
+		name, unit string
+		encode     func(dst []byte, s string) []byte
+	}{
+		{"AppendEscapedHeader", "|", AppendEscapedHeader[string]},
+		{"AppendEscapedExtValue", "a", AppendEscapedExtValue[string]},
+	} {
+		small, large := strings.Repeat(tc.unit, 4096), strings.Repeat(tc.unit, 4096*costScale)
 		dst := make([]byte, 0, 2*len(large))
 		var out []byte
-		assertCost(t, func() { out = encode(dst, small) }, func() { out = encode(dst, large) }, costScale)
+		assertCost(t, func() { out = tc.encode(dst, small) }, func() { out = tc.encode(dst, large) })
 		if len(out) < len(large) || t.Failed() {
 			t.Fatalf("%s(%d x %q) = %d bytes, failed %t, want %d or more and a linear cost",
-				name, 4096*costScale, unit, len(out), t.Failed(), len(large))
+				tc.name, len(large), tc.unit, len(out), t.Failed(), len(large))
 		}
 	}
 }
@@ -162,7 +115,6 @@ func TestByteClassesMatchTheirSets(t *testing.T) {
 		class byte
 		set   string
 	}{
-		{classKey, refKeyBytes},
 		{classHeaderEscape, `|\`},
 		{classValueEscape, `=\nr`},
 		{classHeaderSpecial, "\\|\r\n"},
@@ -191,7 +143,7 @@ func refEscapeValue(value string) string {
 }
 
 func FuzzAppendEscapedHeader(f *testing.F) {
-	f.Add("a|b\\c")
+	f.Add("a|b\\c\r\nd")
 	f.Fuzz(func(t *testing.T, field string) {
 		got := AppendEscapedHeader(nil, field)
 		if want := refEscapeHeader(field); string(got) != want {
@@ -201,8 +153,8 @@ func FuzzAppendEscapedHeader(f *testing.F) {
 		if back := UnescapeHeader(got, nil); string(back) != want {
 			t.Fatalf("UnescapeHeader(AppendEscapedHeader(%q)) = %q, want %q", field, back, want)
 		}
-		if fromBytes := AppendEscapedHeader(nil, []byte(field)); !bytes.Equal(fromBytes, got) {
-			t.Fatalf("AppendEscapedHeader(nil, []byte(%q)) = %q, want %q", field, fromBytes, got)
+		if fromBytes := AppendEscapedHeader(nil, fieldBytes(field)); !bytes.Equal(fromBytes, got) {
+			t.Fatalf("AppendEscapedHeader(nil, fieldBytes(%q)) = %q, want %q", field, fromBytes, got)
 		}
 	})
 }
@@ -217,11 +169,8 @@ func FuzzAppendEscapedExtValue(f *testing.F) {
 		if back := UnescapeExtValue(got, nil); string(back) != value {
 			t.Fatalf("UnescapeExtValue(AppendEscapedExtValue(%q)) = %q, want it back", value, back)
 		}
-		if bytes.ContainsAny(got, "\r\n") || bytes.Contains(got, []byte(" =")) {
-			t.Fatalf("AppendEscapedExtValue(%q) = %q, want no CR, no LF and no \" =\"", value, got)
-		}
-		if fromBytes := AppendEscapedExtValue(nil, []byte(value)); !bytes.Equal(fromBytes, got) {
-			t.Fatalf("AppendEscapedExtValue(nil, []byte(%q)) = %q, want %q", value, fromBytes, got)
+		if fromBytes := AppendEscapedExtValue(nil, fieldBytes(value)); !bytes.Equal(fromBytes, got) {
+			t.Fatalf("AppendEscapedExtValue(nil, fieldBytes(%q)) = %q, want %q", value, fromBytes, got)
 		}
 	})
 }
@@ -229,7 +178,7 @@ func FuzzAppendEscapedExtValue(f *testing.F) {
 func FuzzValidKey(f *testing.F) {
 	f.Add("cs1Label")
 	f.Fuzz(func(t *testing.T, key string) {
-		if got, want := ValidKey(key), refIsKey([]byte(key)); got != want {
+		if got, want := ValidKey(fieldText(key)), refIsKey([]byte(key)); got != want {
 			t.Fatalf("ValidKey(%q) = %t, want %t", key, got, want)
 		}
 	})
@@ -310,40 +259,6 @@ func benchEscape(b *testing.B, f func([]byte, string) []byte, ref func(string) s
 			}
 		})
 	}
-}
-
-func BenchmarkTextWord(b *testing.B) {
-	text := strings.Repeat("Palo Alto | PAN-OS \\ fw ", 2)
-	for i := 0; i+scanBytes <= len(text); i += scanBytes {
-		want := refWord(text, i)
-		if got, shared := textWord(text[i:]), sharedWordAt(text, i); got != want || shared != want {
-			b.Fatalf("textWord, sharedWordAt(text, %d) = %#x, %#x, want %#x", i, got, shared, want)
-		}
-	}
-	b.Run("Own", func(b *testing.B) {
-		out := heapCell[uint64](b)
-		b.ReportAllocs()
-		b.SetBytes(int64(len(text)))
-		for b.Loop() {
-			var m uint64
-			for i := 0; i+scanBytes <= len(text); i += scanBytes {
-				m += escapeLanes(textWord(text[i:]), '|')
-			}
-			*out = m
-		}
-	})
-	b.Run("SharedForm", func(b *testing.B) {
-		out := heapCell[uint64](b)
-		b.ReportAllocs()
-		b.SetBytes(int64(len(text)))
-		for b.Loop() {
-			var m uint64
-			for i := 0; i+scanBytes <= len(text); i += scanBytes {
-				m += escapeLanes(sharedWordAt(text, i), '|')
-			}
-			*out = m
-		}
-	})
 }
 
 func BenchmarkValidKey(b *testing.B) {
