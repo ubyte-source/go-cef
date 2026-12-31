@@ -86,7 +86,9 @@ fmt.Printf("%q\n", cef.UnescapeExtValue([]byte(`a\=b\nc`), nil))
 
 Both return the field itself, its capacity capped, when it holds no backslash, and otherwise decode
 it over `dst[:0]`; `dst` may be the field itself, which decodes it in place, and they allocate once
-only when `dst` has less room than the field. A backslash before any other byte stays.
+only when `dst` has less room than the field. What they return may then be the input, so it is not
+to be the `dst` of a later call, which would write over it: keep one `dst` with the room of the
+longest field. A backslash before any other byte stays.
 
 `SeverityLevel` reads the Severity field once and returns its `Level`, its number and whether the
 field is an integer 0 to 10 or a level name in any letter case:
@@ -129,7 +131,7 @@ spaces of the last value of an event, so a writer that keeps them puts that pair
   `Reset` drops the Event's reference to it and keeps the storage, for an Event kept in a pool.
 - `Bytes` and the views `UnescapeHeader` and `UnescapeExtValue` return for a clean field are slices
   of the input whose capacity ends with the field, so an append to one copies instead of writing
-  over the input.
+  over the input. Passed as a `dst`, such a view is written over.
 - `Clone` returns a new Event that owns its bytes and pairs: one allocation for the Event, one for
   the bytes from its first header field to the end of its last span when there are any, and one for
   its pairs when there are any. `CloneTo` writes the copy into an Event of the caller's, reusing its
@@ -269,7 +271,9 @@ input holds them, escapes kept, with one `|` after each field. They refuse an Ev
 not read back to it, or is not UTF-8, in this order: `ErrIncompleteHeader` unless `HeaderComplete`,
 then `ErrExtOverflow` for an Event of more than `MaxExtensions` pairs or one whose last value a cut
 at a pair limit left ending in a space, CR or LF, then `ErrInvalidUTF8`. `AppendText` allocates
-nothing when `dst` has room, and `MarshalText` allocates the text once.
+nothing when `dst` has room, and `MarshalText` allocates the text once. The methods of an Event take
+a pointer: `encoding/json` writes `{}`, with no error, for an Event given to it by value, so give it
+a `*Event` or an Event it can address.
 
 ## Operational limits
 
