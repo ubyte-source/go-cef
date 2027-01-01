@@ -426,7 +426,7 @@ func TestEventStringWritesEachLineBreakAsASpace(t *testing.T) {
 func TestEventStringAllocsOnceAcrossLengths(t *testing.T) {
 	const count = 10000
 	key, value := strings.Repeat("k", 60), strings.Repeat("v", 31)
-	pairs := " k=" + value + strings.Repeat(" "+key+"="+value, 2) + strings.Repeat(" a=1", count-3)
+	pairs := " " + key[:30] + "=" + value + strings.Repeat(" "+key+"="+value, 2) + strings.Repeat(" a=1", count-3)
 	lines := make([]string, 1, 65)
 	lines[0] = "CEF:9999"
 	for n := range 64 {
